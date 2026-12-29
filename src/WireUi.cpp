@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 using wire::kStrings;
@@ -22,7 +23,7 @@ constexpr uint32_t kHint = 0xFFD27A;
 constexpr uint32_t kKin[6] = {0xFFA51E, 0xFF4B5C, 0xD65CFF, 0x3D8BFF, 0x1FE0A8, 0xB8E62E};
 
 constexpr int kSegments = 12;               // of a drawn string
-constexpr int kReach = 11;                  // px a string swings to a side
+constexpr int kReach = 8;                   // px a string swings to a side: within its own band
 constexpr float kTop = 7;
 constexpr float kBowAt = 0.86f;             // down the string
 
@@ -41,6 +42,9 @@ struct {
 struct {
     wire::WireEngine* e;
     float k = 1;                            // display pixels a design pixel
+    uint16_t* pic = nullptr;                // the stage, w x h pixels, while the app is open
+    int w = 0, h = 0;
+    lv_image_dsc_t image;
     // What the encoder set; kept while the app is closed.
     float material = 1.0f, bloom = 0.5f;
     int tuning = 0, key = 0, param = Material;
@@ -50,6 +54,7 @@ struct {
     float bow[kStrings];
     float hair[kStrings];                   // where the bow has got to
     bool still[kStrings];
+    float wide[kStrings];                   // the widest of swing
     float press = -1;                       // the encoder's bow, shown while >= 0
     uint16_t held = 0;
     int hint = HitPad;
@@ -77,17 +82,119 @@ float stringX(int s) { return 12.0f + 19.7f * (float)s; }
 float stringEnd(int s) { return 122.0f + 106.0f * std::exp(-(float)s / 5.0f); }
 int px(float v) { return (int)std::lround(v * S.k); }
 
-void stringArea(int s, lv_area_t* a)
+/* ── Drawing ─────────────────────────────────────────────────────────── */
+
+/* The strings are painted into a picture of the stage here, and LVGL copies
+ * the parts that changed: a swinging string as LVGL's own lines is thirty
+ * slanted ones, and sixteen strings took the board 200 ms a frame. Each string
+ * has a band of its own, half way to its neighbours, painted over whole. */
+
+int bandFrom(int s) { return s ? px(stringX(s) - 9.85f) : 0; }
+int bandTo(int s) { return s < kStrings - 1 ? px(stringX(s) + 9.85f) : S.w; }
+
+/// The background to a colour in sixteen steps, as pixels.
+struct Shade {
+    uint16_t v[17];
+    explicit Shade(uint32_t c)
+    {
+        for (int i = 0; i <= 16; ++i) v[i] = lv_color_to_u16(C(mix(kBack, c, (float)i / 16.0f)));
+    }
+    uint16_t at(float cover) const { return v[(int)(std::clamp(cover, 0.0f, 1.0f) * 16.0f + 0.5f)]; }
+};
+
+/// The pixels x1..x2 of a row, the two at its ends by how much of them it covers.
+inline void run(uint16_t* row, int from, int to, float x1, float x2, const Shade& c, float opa)
 {
-    lv_area_t o;
-    lv_obj_get_coords(U.stage, &o);
-    a->x1 = o.x1 + px(stringX(s) - kReach - 3);
-    a->x2 = o.x1 + px(stringX(s) + kReach + 3);
-    a->y1 = o.y1;
-    a->y2 = o.y1 + px(stringEnd(s) + 5);
+    const int a = std::max((int)x1, from), b = std::min((int)x2, to - 1);
+    for (int x = a; x <= b; ++x) row[x] = c.at(opa * (std::min(x2, (float)(x + 1)) - std::max(x1, (float)x)));
 }
 
-/* ── Drawing ─────────────────────────────────────────────────────────── */
+void box(int from, int to, float x1, float y1, float x2, float y2, uint16_t c)
+{
+    const int a = std::max(px(x1), from), b = std::min(px(x2), to);
+    for (int y = std::max(px(y1), 0); y < std::min(px(y2), S.h); ++y)
+        for (int x = a; x < b; ++x) S.pic[y * S.w + x] = c;
+}
+
+void paintString(int s)
+{
+    const int from = bandFrom(s), to = bandTo(s);
+    static const uint16_t back = lv_color_to_u16(C(kBack));
+    for (int y = 0; y < S.h; ++y) std::fill(S.pic + y * S.w + from, S.pic + y * S.w + to, back);
+
+    // The bridge the strings end on, under the string.
+    static const Shade wood(0x3A2C22);
+    for (int x = from; x < to; ++x) {
+        const float at = ((float)x + 0.5f) / S.k;
+        const int a = std::clamp((int)((at - 12.0f) / 19.7f), 0, kStrings - 2);
+        if (at < stringX(0) - 2.5f || at > stringX(kStrings - 1) + 2.5f) continue;
+        const float rise = (stringEnd(a + 1) - stringEnd(a)) / 19.7f;
+        const float mid = (stringEnd(a) + rise * std::clamp(at - stringX(a), 0.0f, 19.7f)) * S.k;
+        const float half = 2.5f * S.k * std::sqrt(1 + rise * rise);
+        for (int y = std::max((int)(mid - half), 0); y <= std::min((int)(mid + half), S.h - 1); ++y)
+            S.pic[y * S.w + x] = wood.at(std::min(mid + half, (float)(y + 1)) - std::max(mid - half, (float)y));
+    }
+
+    const float x = stringX(s) * S.k, end = stringEnd(s) * S.k, top = kTop * S.k;
+    const float half = 0.5f * S.k * (s < 5 ? 3.0f : s < 10 ? 2.5f : 2.0f);
+    const uint32_t c = mix(mix(kBack, colour(s), 0.38f), colour(s), S.show[s] * 1.6f);
+    const Shade line(S.still[s] ? c : mix(c, 0xFFFFFF, (S.show[s] - 0.45f) * 0.9f)), soft(c);
+    float wide = 0;
+    if (!S.still[s])
+        for (float v : S.swing[s]) wide = std::max(wide, std::fabs(v));
+    const float step = kSegments / (end - top);
+    for (int y = (int)top; y < std::min((int)end, S.h); ++y) {
+        uint16_t* row = S.pic + y * S.w;
+        float d = 0;
+        if (wide > 0) {
+            const float at = std::clamp(((float)y + 0.5f - top) * step, 0.0f, (float)kSegments - 0.001f);
+            const int k = (int)at;
+            d = S.k * (S.swing[s][k] + (S.swing[s][k + 1] - S.swing[s][k]) * (at - (float)k));
+            // A wide swing leaves its other side as an afterimage.
+            if (wide > 2.5f) run(row, from, to, x - d - half, x - d + half, soft, 0.3f);
+        }
+        run(row, from, to, x + d - half, x + d + half, line, 1);
+    }
+    const float r = 3.5f * S.k;
+    for (int y = std::max((int)(end - r), 0); y <= std::min((int)(end + r), S.h - 1); ++y) {
+        const float up = (float)y + 0.5f - end, w = r * r - up * up;
+        if (w > 0) run(S.pic + y * S.w, from, to, x - std::sqrt(w), x + std::sqrt(w), soft, 1);
+    }
+
+    if (S.bow[s] > 0.01f) {
+        const float sx = stringX(s), y = kTop + (stringEnd(s) - kTop) * kBowAt, h = 2.0f + 6.0f * S.bow[s];
+        const float l = sx - 9.5f;
+        box(from, to, l, y - h / 2, sx + 9.5f, y + h / 2, lv_color_to_u16(C(kHair)));
+        for (int k = 0; k < 3; ++k) {       // marks on the hair, so that it is seen to travel
+            float m = std::fmod(S.hair[s] + 7.0f * (float)k, 21.0f);
+            if (m < 0) m += 21.0f;
+            if (m < 17.0f) box(from, to, l + m, y - h / 2, l + m + 2, y + h / 2, lv_color_to_u16(C(0xB08A50)));
+        }
+    }
+}
+
+/// String @p s drawn anew, @p reach design pixels to its sides handed to the display.
+void repaint(int s, float reach)
+{
+    if (!S.pic) return;
+    paintString(s);
+    lv_area_t o;
+    lv_obj_get_coords(U.stage, &o);
+    lv_area_t a = {(int32_t)(o.x1 + std::max(bandFrom(s), px(stringX(s) - reach))), o.y1 + px(kTop) - 1,
+                   (int32_t)(o.x1 + std::min(bandTo(s) - 1, px(stringX(s) + reach))), o.y1 + px(stringEnd(s) + 5)};
+    lv_obj_invalidate_area(U.stage, &a);
+}
+
+void onStageDraw(lv_event_t* e)
+{
+    if (!S.pic) return;
+    lv_area_t o;
+    lv_obj_get_coords(U.stage, &o);
+    lv_draw_image_dsc_t d;
+    lv_draw_image_dsc_init(&d);
+    d.src = &S.image;
+    lv_draw_image(lv_event_get_layer(e), &d, &o);
+}
 
 void rect(lv_layer_t* l, float x1, float y1, float x2, float y2, uint32_t c, lv_opa_t opa, int radius, const lv_area_t& o)
 {
@@ -99,80 +206,6 @@ void rect(lv_layer_t* l, float x1, float y1, float x2, float y2, uint32_t c, lv_
     lv_area_t a = {(int32_t)(o.x1 + px(x1)), (int32_t)(o.y1 + px(y1)), (int32_t)(o.x1 + px(x2) - 1),
                    (int32_t)(o.y1 + px(y2) - 1)};
     lv_draw_rect(l, &d, &a);
-}
-
-void drawString(lv_layer_t* layer, int s, const lv_area_t& o)
-{
-    const float x = stringX(s), end = stringEnd(s), thick = s < 5 ? 3.0f : s < 10 ? 2.5f : 2.0f;
-    const uint32_t c = mix(mix(kBack, colour(s), 0.38f), colour(s), S.show[s] * 1.6f);
-    const uint32_t core = mix(c, 0xFFFFFF, (S.show[s] - 0.45f) * 0.9f);
-    if (S.still[s]) {
-        rect(layer, x - thick / 2, kTop, x + thick / 2, end, c, LV_OPA_COVER, 0, o);
-    } else {
-        lv_draw_line_dsc_t d;
-        lv_draw_line_dsc_init(&d);
-        d.round_start = d.round_end = 1;
-        float wide = 0;
-        for (float v : S.swing[s]) wide = std::max(wide, std::fabs(v));
-        // A wide swing leaves its other side as an afterimage.
-        for (int pass = wide > 2.5f ? 0 : 1; pass < 2; ++pass) {
-            d.color = C(pass ? core : c);
-            d.opa = pass ? LV_OPA_COVER : LV_OPA_30;
-            d.round_start = d.round_end = pass;           // see-through ends would show twice
-            d.width = px(thick);
-            const float side = pass ? 1.0f : -1.0f;
-            for (int k = 0; k < kSegments; ++k) {
-                d.p1.x = (float)o.x1 + (x + side * S.swing[s][k]) * S.k;
-                d.p1.y = (float)o.y1 + (kTop + (end - kTop) * (float)k / kSegments) * S.k;
-                d.p2.x = (float)o.x1 + (x + side * S.swing[s][k + 1]) * S.k;
-                d.p2.y = (float)o.y1 + (kTop + (end - kTop) * (float)(k + 1) / kSegments) * S.k;
-                lv_draw_line(layer, &d);
-            }
-        }
-    }
-    rect(layer, x - 3.5f, end - 3.5f, x + 3.5f, end + 3.5f, c, LV_OPA_COVER, px(4), o);
-
-    if (S.bow[s] > 0.01f) {
-        const float y = kTop + (end - kTop) * kBowAt, h = 2.0f + 6.0f * S.bow[s];
-        const float l = x - 10.5f, r = x + 10.5f;
-        rect(layer, l, y - h / 2, r, y + h / 2, kHair, LV_OPA_COVER, px(2), o);
-        for (int k = 0; k < 3; ++k) {       // marks on the hair, so that it is seen to travel
-            float m = std::fmod(S.hair[s] + 7.0f * (float)k, 21.0f);
-            if (m < 0) m += 21.0f;
-            if (m > 19.0f) continue;
-            rect(layer, l + m, y - h / 2, l + m + 2, y + h / 2, 0xB08A50, LV_OPA_COVER, 0, o);
-        }
-    }
-}
-
-void onStageDraw(lv_event_t* e)
-{
-    lv_layer_t* layer = lv_event_get_layer(e);
-    lv_area_t o;
-    lv_obj_get_coords(U.stage, &o);
-    const lv_area_t& clip = layer->_clip_area;
-
-    // The bridge the strings end on, under all of them.
-    lv_draw_line_dsc_t d;
-    lv_draw_line_dsc_init(&d);
-    d.color = C(0x3A2C22);
-    d.width = px(5);
-    d.round_start = d.round_end = 1;
-    for (int s = 0; s + 1 < kStrings; ++s) {
-        if ((float)clip.x1 > (float)o.x1 + (stringX(s + 1) + 5) * S.k || (float)clip.x2 < (float)o.x1 + (stringX(s) - 5) * S.k)
-            continue;
-        d.p1.x = (float)o.x1 + stringX(s) * S.k;
-        d.p1.y = (float)o.y1 + stringEnd(s) * S.k;
-        d.p2.x = (float)o.x1 + stringX(s + 1) * S.k;
-        d.p2.y = (float)o.y1 + stringEnd(s + 1) * S.k;
-        lv_draw_line(layer, &d);
-    }
-    for (int s = 0; s < kStrings; ++s) {
-        lv_area_t a;
-        stringArea(s, &a);
-        if (a.x1 > clip.x2 || a.x2 < clip.x1 || a.y1 > clip.y2) continue;
-        drawString(layer, s, o);
-    }
 }
 
 void text(lv_layer_t* l, const char* t, const lv_font_t* f, uint32_t c, float x1, float y1, float x2, const lv_area_t& o)
@@ -230,7 +263,7 @@ void onPanelDraw(lv_event_t* e)
         for (int k = 0; k < kParams; ++k)
             rect(l, 4 + 11.0f * (float)k, 6, 10 + 11.0f * (float)k, 12, k == S.param ? accent : 0x34343E, LV_OPA_COVER, px(3), o);
     }
-    text(l, value, &lv_font_montserrat_26, kText, 0, 14, kW, o);
+    text(l, value, &lv_font_montserrat_24, kText, 0, 14, kW, o);
     rect(l, 4, 46, kW, 49, 0x26262E, LV_OPA_COVER, 0, o);
     for (int k = 0; k < stops; ++k) {
         const float x = 4 + (kW - 6) * (float)k / (float)(stops - 1);
@@ -239,7 +272,7 @@ void onPanelDraw(lv_event_t* e)
     rect(l, 4, 46, 4 + (kW - 4) * at, 49, accent, LV_OPA_COVER, 0, o);
     const float x = 4 + (kW - 6) * at;
     rect(l, x - 3, 43, x + 5, 52, accent, LV_OPA_COVER, px(3), o);
-    text(l, kHints[S.hint], &lv_font_montserrat_12, kHint, 0, 54, kW, o);
+    text(l, kHints[S.hint], &lv_font_montserrat_10, kHint, 0, 54, kW, o);
 }
 
 void panelChanged() { if (U.panel) lv_obj_invalidate(U.panel); }
@@ -319,7 +352,7 @@ lv_obj_t* wire_ui_create(lv_obj_t* parent, wire::WireEngine& engine)
     engine.setTuning(S.tuning);
     engine.setKey(S.key);
     for (int s = 0; s < kStrings; ++s) {
-        S.show[s] = S.bow[s] = S.hair[s] = 0;
+        S.show[s] = S.bow[s] = S.hair[s] = S.wide[s] = 0;
         S.still[s] = true;
     }
     S.press = -1;
@@ -347,6 +380,20 @@ lv_obj_t* wire_ui_create(lv_obj_t* parent, wire::WireEngine& engine)
     for (lv_event_code_t c : {LV_EVENT_PRESSED, LV_EVENT_PRESSING, LV_EVENT_RELEASED, LV_EVENT_PRESS_LOST})
         lv_obj_add_event_cb(U.stage, onTouch, c, nullptr);
 
+    S.w = px(320), S.h = px(240);
+    S.pic = static_cast<uint16_t*>(std::malloc((size_t)S.w * S.h * 2));
+    if (S.pic) {
+        std::memset(&S.image, 0, sizeof S.image);
+        S.image.header.magic = LV_IMAGE_HEADER_MAGIC;
+        S.image.header.cf = LV_COLOR_FORMAT_RGB565;
+        S.image.header.w = (uint16_t)S.w;
+        S.image.header.h = (uint16_t)S.h;
+        S.image.header.stride = (uint16_t)(S.w * 2);
+        S.image.data_size = (uint32_t)S.w * S.h * 2;
+        S.image.data = reinterpret_cast<const uint8_t*>(S.pic);
+        for (int s = 0; s < kStrings; ++s) paintString(s);
+    }
+
     U.panel = plain(U.stage);
     lv_obj_set_pos(U.panel, px(150), px(166));
     lv_obj_set_size(U.panel, px(168), px(72));
@@ -355,7 +402,12 @@ lv_obj_t* wire_ui_create(lv_obj_t* parent, wire::WireEngine& engine)
     return U.root;
 }
 
-void wire_ui_forget() { std::memset(&U, 0, sizeof U); }
+void wire_ui_forget()
+{
+    std::memset(&U, 0, sizeof U);
+    std::free(S.pic);
+    S.pic = nullptr;
+}
 
 void wire_ui_tick(uint16_t held)
 {
@@ -396,9 +448,8 @@ void wire_ui_tick(uint16_t held)
             S.bow[s] = bow;
             // Up bow, down bow, each about a second.
             S.hair[s] += (((lv_tick_get() + 170u * (uint32_t)s) / 1100u) & 1 ? 1.0f : -1.0f) * (0.7f + 2.6f * bow);
-            lv_area_t a;
-            stringArea(s, &a);
-            lv_obj_invalidate_area(U.stage, &a);
+            repaint(s, std::max(std::max(wide, S.wide[s]) + 3, bowed ? 10.0f : 4.5f));
+            S.wide[s] = wide;
         }
     }
 
@@ -431,7 +482,7 @@ void wire_ui_turn(int steps)
     case Tune:
         S.tuning = std::clamp(S.tuning + (steps > 0 ? 1 : -1), 0, wire::kTunings - 1);
         S.e->setTuning(S.tuning);
-        if (U.stage) lv_obj_invalidate(U.stage);        // the colours are the tuning's
+        for (int s = 0; s < kStrings; ++s) repaint(s, 10);       // the colours are the tuning's
         break;
     default:
         S.key = std::clamp(S.key + (steps > 0 ? 1 : -1), wire::kKeyMin, wire::kKeyMax);

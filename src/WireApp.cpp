@@ -10,7 +10,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <chrono>
 #include <memory>
+#include <thread>
 
 #include <crosspad/app/AppRegistrar.hpp>
 #include <crosspad/audio/IFxBus.hpp>
@@ -159,9 +161,15 @@ void onEncoderKey(lv_event_t* e)
     wire_ui_pressed_harder(top);
 }
 
-/* The power button's click: a hand laid across all the strings. */
+/* The power button's click: a hand laid across all the strings; with none
+ * ringing it closes the app, unless it is the one app of its kit. */
 bool onPowerBack(void*)
 {
+#ifndef WIRE_ONLY_APP
+    bool ringing = false;
+    for (int i = 0; i < wire::kStrings; ++i) ringing |= s_engine.amp(i) > 0.004f;
+    if (!ringing) return false;
+#endif
     s_engine.dampAll();
     return true;
 }
@@ -207,6 +215,10 @@ void lv_DestroyWire(lv_obj_t* root)
     }
     s_engine.dampAll();
     if (crosspad::IFxBus* b = bus()) b->detach();
+    /* The render may still be inside its last block; a few later it is not, and
+     * the memory goes before the next app asks for its own. */
+    std::this_thread::sleep_for(std::chrono::milliseconds(8));
+    s_engine.unload();
     crosspad_gui::ui_back_remove(s_backToken);
     s_backToken = 0;
     crosspad_gui::nav_group_close(s_group);

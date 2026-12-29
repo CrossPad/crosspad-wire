@@ -9,7 +9,8 @@ namespace wire {
 
 namespace {
 
-constexpr uint32_t kSub = 16;           // frames a sub-block; every line is longer (see the header)
+constexpr uint32_t kSub = 16;           // samples a sub-block; every line is longer (see the header)
+constexpr uint32_t kBlock = 32;         // samples a control step: 64 frames out, the board's block
 constexpr float kPi = 3.14159265f;
 constexpr float kBeta = 0.127f;         // where the hammer and the bow meet the string
 constexpr float kUp = 0.25f;            // the bridge going up and down: 1 / sqrt(16) for every string
@@ -107,6 +108,46 @@ struct Line {
     float breathPhase = 0;
 };
 
+/// Two samples out for one in, a block at a time: a half-band filter, 16 taps
+/// on the odd phase.
+template <int N>
+struct Up2 {
+    static constexpr int kPairs = 8, kPast = 2 * kPairs - 1;
+    float h[kPast + N] = {};           // the last 15, then the block
+    float c[kPairs] = {};
+    void init()
+    {
+        std::memset(h, 0, sizeof h);
+        float sum = 0;
+        for (int j = 0; j < kPairs; ++j) {
+            const float x = (float)j + 0.5f;
+            const float w = 0.42f + 0.5f * std::cos(kPi * x / (kPairs + 0.25f)) + 0.08f * std::cos(2 * kPi * x / (kPairs + 0.25f));
+            c[j] = std::sin(kPi * x) / (kPi * x) * w;
+            sum += 2 * c[j];
+        }
+        for (float& v : c) v /= sum;
+    }
+    /// The block is in h + kPast; every other float of @p out, from the first.
+    void run(float* out)
+    {
+        const float c0 = c[0], c1 = c[1], c2 = c[2], c3 = c[3], c4 = c[4], c5 = c[5], c6 = c[6], c7 = c[7];
+        const float* m = h + kPast - kPairs;
+        for (int i = 0; i < N; ++i, ++m, out += 4) {
+            out[0] = m[0];
+            float s = c0 * (m[1] + m[0]);
+            s += c1 * (m[2] + m[-1]);
+            s += c2 * (m[3] + m[-2]);
+            s += c3 * (m[4] + m[-3]);
+            s += c4 * (m[5] + m[-4]);
+            s += c5 * (m[6] + m[-5]);
+            s += c6 * (m[7] + m[-6]);
+            s += c7 * (m[8] + m[-7]);
+            out[2] = s;
+        }
+        std::memmove(h, h + N, kPast * sizeof(float));
+    }
+};
+
 struct Reson {      // a band-pass, unit gain at its centre
     float b0 = 0, a1 = 0, a2 = 0, z1 = 0, z2 = 0;
     void set(float hz, float q, float rate)
@@ -136,10 +177,15 @@ constexpr float kSpreadMs[2] = {5.1f, 8.3f};
 } // namespace
 
 struct WireEngine::Dsp {
-    float rate = 44100;
+    float rate = 22050;                 // half the output's: the strings have little above 10 kHz
+    Up2<kBlock> upL, upR;
+    float ready[4 * kBlock] = {};       // frames made and not yet given away
+    uint32_t readyAt = 2 * kBlock;
+    int still = 0;                      // control steps with nothing to hear
     uint32_t pos = 0;
     Line s[kStrings];
-    std::unique_ptr<float[]> strings, room;
+    std::unique_ptr<float[]> room;
+    float* strings = nullptr;
     size_t stringFloats = 0, roomFloats = 0;
 
     float x[kStrings][kSub];
@@ -233,7 +279,7 @@ struct WireEngine::Dsp {
         const float spot = l.bow > 0 ? 1.0f : 1.0f + 0.12f * noise();
         l.bowAt = std::max(3, (int)(kBeta * spot * l.period + 0.5f));
         const float ms = now.width * std::pow(l.period / 200.0f, 0.45f) * (1.7f - 1.15f * vel) * (0.94f + 0.06f * noise());
-        const float n = clampf(ms * 0.001f * rate, 6.0f, 0.62f * l.period);
+        const float n = clampf(ms * 0.001f * rate, 4.0f, 0.62f * l.period);
         l.left = (int)n;
         const float w = 2 * kPi / (float)l.left;
         l.hC = std::cos(w);
@@ -245,20 +291,26 @@ struct WireEngine::Dsp {
         l.hAmp = 0.5f * 0.21f * loud * std::sqrt(l.period / n);
         l.nEnv = 0.7f * loud * now.noise * (0.35f + 0.65f * vel);
         l.nDecay = std::exp(-1.0f / (0.004f * rate));
-        l.nCut = clampf(0.08f + 0.5f * vel * vel, 0, 0.7f);
+        l.nCut = clampf(0.15f + 0.85f * vel * vel, 0, 0.91f);
         l.tension = 0.0035f * vel * vel * vel;
     }
 
-    void prepare(uint32_t sampleRate);
+    ~Dsp() { std::free(strings); }
+    bool prepare(uint32_t sampleRate);
     void control(WireEngine& e, uint32_t frames);
     void strings16(uint32_t m);
-    void space(float* out, uint32_t m);
+    void space(float* outL, float* outR, uint32_t m);
+    void step(WireEngine& e);
     void picture(WireEngine& e);
 };
 
-void WireEngine::Dsp::prepare(uint32_t sampleRate)
+bool WireEngine::Dsp::prepare(uint32_t sampleRate)
 {
-    rate = (float)sampleRate;
+    rate = 0.5f * (float)sampleRate;
+    upL.init();
+    upR.init();
+    readyAt = 2 * kBlock;
+    still = 0;
     // The lowest pitch a string can be asked for sets its line: 0-4 the
     // root's octave, 5-9 the next, 10-15 the third, a whole tone to spare.
     const float lowest = kRootHz * std::exp2((float)kKeyMin / 12.0f) * 0.86f;
@@ -271,8 +323,11 @@ void WireEngine::Dsp::prepare(uint32_t sampleRate)
         len[i] = n;
         stringFloats += n;
     }
-    strings = std::make_unique<float[]>(stringFloats);
-    float* p = strings.get();
+    std::free(strings);
+    strings = static_cast<float*>(fastAlloc(stringFloats * sizeof(float)));   // read and written every block
+    if (!strings) return false;
+    std::fill_n(strings, stringFloats, 0.0f);
+    float* p = strings;
     for (int i = 0; i < kStrings; ++i) {
         s[i] = Line();
         s[i].buf = p;
@@ -314,6 +369,7 @@ void WireEngine::Dsp::prepare(uint32_t sampleRate)
     pos = 0;
     env = dcL = dcR = dcXL = dcXR = 0;
     tuning = -1;
+    return true;
 }
 
 /// The setters' wishes, once a block.
@@ -436,7 +492,7 @@ void WireEngine::Dsp::control(WireEngine& e, uint32_t frames)
 void WireEngine::Dsp::strings16(uint32_t m)
 {
     const float inv = 1.0f / (float)m;
-    const float part = (float)m / kSub, slew = 0.14f * part, glide = std::min((float)m / (0.075f * rate), 1.0f);
+    const float part = (float)m / kSub, slew = 0.26f * part, glide = std::min((float)m / (0.075f * rate), 1.0f);
     float sumU[kSub] = {}, sumR[kSub] = {};
 
     // What comes back to the bridge on every string.
@@ -566,8 +622,8 @@ void WireEngine::Dsp::strings16(uint32_t m)
             both += xs[n] * h;
             each += xs[n] * xs[n] + h * h;
         }
-        l.both += (both - l.both) * 0.02f;
-        l.each += (each - l.each) * 0.02f;
+        l.both += (both - l.both) * 0.04f;
+        l.each += (each - l.each) * 0.04f;
         const float hold = std::clamp(2 * l.both / l.each - 0.4f, 0.0f, 0.3f) * force;
         if (hold > 0 || l.hold > 0) {
             float k = l.hold;
@@ -596,7 +652,7 @@ void WireEngine::Dsp::strings16(uint32_t m)
 }
 
 /// The box, the room and the limiter over mixL / mixR.
-void WireEngine::Dsp::space(float* out, uint32_t m)
+void WireEngine::Dsp::space(float* outL, float* outR, uint32_t m)
 {
     const float wood = now.body * 0.9f, dry = 0.34f * now.gain;
     const float send = 0.10f + 0.50f * bloom, size = 0.60f + 0.36f * std::sqrt(bloom);
@@ -638,7 +694,7 @@ void WireEngine::Dsp::space(float* out, uint32_t m)
         float* side = mix[k & 1];
         uint32_t at = roomAt[k];
         for (uint32_t n = 0; n < m; ++n) {
-            lp += 0.42f * (roomLine[k][at] - lp);
+            lp += 0.66f * (roomLine[k][at] - lp);
             if (++at == roomLen[k]) at = 0;
             tap[k][n] = lp;
             all[n] += lp;
@@ -656,15 +712,15 @@ void WireEngine::Dsp::space(float* out, uint32_t m)
     }
 
     for (uint32_t n = 0; n < m; ++n) {
-        dcL = mixL[n] - dcXL + 0.9985f * dcL;
+        dcL = mixL[n] - dcXL + 0.997f * dcL;
         dcXL = mixL[n];
-        dcR = mixR[n] - dcXR + 0.9985f * dcR;
+        dcR = mixR[n] - dcXR + 0.997f * dcR;
         dcXR = mixR[n];
         const float peak = std::max(std::fabs(dcL), std::fabs(dcR));
         env = peak > env ? env + rise * (peak - env) : env * fall;
         const float gain = env > 0.35f ? 0.35f / env * (1 + 0.45f * (env - 0.35f) / (0.4f + env)) : 1.0f;
-        out[2 * n] = softClip(gain * dcL);
-        out[2 * n + 1] = softClip(gain * dcR);
+        outL[n] = softClip(gain * dcL);
+        outR[n] = softClip(gain * dcR);
     }
 }
 
@@ -702,13 +758,16 @@ WireEngine::WireEngine()
 }
 WireEngine::~WireEngine() = default;
 
+void WireEngine::unload() { d_.reset(); }
+
 void WireEngine::onPrepare(uint32_t, uint32_t sampleRate)
 {
-    auto d = std::make_unique<Dsp>();
+    d_.reset();
+    auto d = makeFast<Dsp>();
+    if (!d) return;
     d->material = material_.load();
     d->bloom = bloom_.load();
-    d->prepare(sampleRate);
-    d_ = std::move(d);
+    if (d->prepare(sampleRate)) d_ = std::move(d);
 }
 
 size_t WireEngine::memoryBytes() const
@@ -753,6 +812,39 @@ void WireEngine::shape(int s, float out[kShape]) const
         out[k] = (float)shape_[s & 15][k].load(std::memory_order_relaxed) * (1.0f / kShapeScale);
 }
 
+/// The next 2 * kBlock frames into ready.
+void WireEngine::Dsp::step(WireEngine& e)
+{
+    /* Nobody at it and the last string long gone: nothing runs until the next
+     * hit, but the knobs' wishes wait in the setters. */
+    if (still > 200) {
+        bool asked = e.held_.load(std::memory_order_relaxed) != 0;
+        for (int i = 0; i < kStrings; ++i) asked |= e.strike_[i].load(std::memory_order_relaxed) != 0;
+        if (!asked) return;
+        still = 0;
+    }
+    control(e, kBlock);
+    for (uint32_t n = 0; n < kBlock; n += kSub) {
+        strings16(kSub);
+        space(upL.h + upL.kPast + n, upR.h + upR.kPast + n, kSub);
+    }
+    upL.run(ready);
+    upR.run(ready + 1);
+    float loud = env;
+    bool busy = false;
+    for (const Line& l : s) {
+        loud = std::max(loud, l.amp);
+        busy |= l.wait >= 0 || l.left > 0 || l.held > 0;
+    }
+    still = busy || loud > 2e-5f ? 0 : still + 1;
+    if (still > 200) std::memset(ready, 0, sizeof ready);
+    shapeIn += kBlock;
+    if (shapeIn >= (uint32_t)(rate * 0.03f)) {
+        shapeIn = 0;
+        picture(e);
+    }
+}
+
 void WireEngine::process(const float*, float* out, uint32_t frames)
 {
     if (!d_) {
@@ -760,22 +852,15 @@ void WireEngine::process(const float*, float* out, uint32_t frames)
         return;
     }
     Dsp& d = *d_;
-    uint32_t done = 0;
-    while (done < frames) {
-        const uint32_t block = std::min<uint32_t>(frames - done, 64);   // the board's; a longer one is cut to it
-        d.control(*this, block);
-        for (uint32_t n = 0; n < block;) {
-            const uint32_t m = std::min(kSub - (d.pos & (kSub - 1)), block - n);
-            d.strings16(m);
-            d.space(out + 2 * (done + n), m);
-            n += m;
+    for (uint32_t done = 0; done < frames;) {
+        if (d.readyAt >= 2 * kBlock) {
+            d.step(*this);
+            d.readyAt = 0;
         }
-        done += block;
-        d.shapeIn += block;
-        if (d.shapeIn >= (uint32_t)(d.rate * 0.03f)) {
-            d.shapeIn = 0;
-            d.picture(*this);
-        }
+        const uint32_t n = std::min(frames - done, 2 * kBlock - d.readyAt);
+        std::memcpy(out + 2 * done, d.ready + 2 * d.readyAt, n * 2 * sizeof(float));
+        d.readyAt += n;
+        done += n;
     }
     float peak = 0;
     for (uint32_t n = 0; n < frames * 2; ++n) peak = std::max(peak, std::fabs(out[n]));

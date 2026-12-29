@@ -23,6 +23,7 @@
 
 #include "crosspad/audio/IAudioNode.hpp"
 
+#include "FastRam.hpp"
 #include "WireTables.hpp"
 
 #include <atomic>
@@ -74,6 +75,10 @@ public:
     /// The output's peak over the last block.
     float level() const { return level_.load(std::memory_order_relaxed); }
 
+    /// Gives the memory back. Only once no render can still be inside (some
+    /// blocks after detach()); onPrepare() takes it again.
+    void unload();
+
     // ── IAudioNode ─────────────────────────────────────────────────────────
     void process(const float* in, float* out, uint32_t frames) override;
     void onPrepare(uint32_t maxFrames, uint32_t sampleRate) override;
@@ -97,7 +102,7 @@ private:
     std::atomic<int16_t> shape_[kStrings][kShape];
     std::atomic<float> level_{0.0f};
 
-    std::unique_ptr<Dsp> d_;
+    FastPtr<Dsp> d_;
 };
 
 } // namespace wire

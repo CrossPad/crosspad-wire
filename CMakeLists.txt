@@ -1,7 +1,7 @@
 # Wire -- ESP-IDF component.
 #
-# The one app of the wire firmware kit (crosspad-app.json "kits"): built into
-# that image only. In any other kit it is a component with no sources, so the
+# Built into the kits its crosspad-app.json names: its own (it starts straight
+# into the app) and synth (a home screen). In any other kit it is a component with no sources, so the
 # full firmware carries no Wire code -- every kB of an image is a kB of
 # PSRAM (it is copied there at boot). The requirements stay the same either
 # way: ESP-IDF reads them in an early pass that does not know the kit.
@@ -34,7 +34,12 @@ idf_component_register(
 )
 
 if(_wire_srcs)
-    set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/src/WireEngine.cpp" PROPERTIES COMPILE_OPTIONS -O2)
+    set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/src/WireEngine.cpp" PROPERTIES
+        COMPILE_OPTIONS "-O2;-fno-math-errno;-fno-trapping-math;-freciprocal-math;-fno-signed-zeros")
+    if(_wire_kit STREQUAL "wire")
+        # Its own kit starts into it: there is no home screen to go back to.
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE WIRE_ONLY_APP=1)
+    endif()
     # WHOLE_ARCHIVE keeps the REGISTER_APP-generated _register_Wire_app()
     # alive through linking -- main calls it via AppRegistry_InitAll().
     set_property(TARGET ${COMPONENT_LIB} PROPERTY WHOLE_ARCHIVE ON)
