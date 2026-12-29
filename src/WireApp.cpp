@@ -20,6 +20,7 @@
 #include <crosspad/platform/PlatformServices.hpp>
 
 #include "crosspad-gui/components/app_icon.h"
+#include "crosspad-gui/components/boot_splash.h"
 #include "crosspad-gui/components/nav_group.h"
 #include "crosspad-gui/components/power_gesture.h"
 #include "crosspad-gui/platform/IGuiPlatform.h"
@@ -106,9 +107,16 @@ lv_group_t* s_group = nullptr;
 lv_obj_t* s_input = nullptr;
 uint32_t s_backToken = 0;
 uint32_t s_padColor[16];
+bool s_greeted = false;
 
 void tick(lv_timer_t*)
 {
+    // Once it can be seen, a hand over the strings from low to high: this is
+    // what is here. Not over somebody already playing.
+    if (!s_greeted && !boot_splash_active()) {
+        s_greeted = true;
+        for (int s = 0; s < wire::kStrings && !s_held.load(); ++s) s_engine.pluck(s, 0.24f, 60.0f * (float)s);
+    }
     wire_ui_tick(s_held.load());
     crosspad::PadManager& pm = crosspad::getPadManager();
     for (uint8_t i = 0; i < 16; ++i) {
@@ -184,10 +192,9 @@ lv_obj_t* lv_CreateWire(lv_obj_t* parent, App* app)
         for (int s = 0; s < (int)crosspad::FxSource::Count; ++s) b->setSend((crosspad::FxSource)s, 0.0f);
         for (int o = 0; o < (int)crosspad::FxOutput::Count; ++o) b->setReturn((crosspad::FxOutput)o, true);
         b->attach(&s_engine);
-        // A hand over the strings from low to high: this is what is here.
-        for (int s = 0; s < wire::kStrings; ++s) s_engine.pluck(s, 0.22f, 65.0f * (float)s);
     }
     for (auto& c : s_padColor) c = 0xFFFFFFFFu;
+    s_greeted = false;
     s_timer = lv_timer_create(tick, kTickMs, nullptr);
     return root;
 }

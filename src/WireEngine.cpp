@@ -45,6 +45,31 @@ inline float softClip(float x)
     return x < 0 ? -y : y;
 }
 
+/// How the bow holds a string that slips by @p t of what it can: all of it,
+/// then less and less, 1 / (t + 0.75)^4. From a table: it is asked for every
+/// sample of every bowed string.
+constexpr int kGrip = 64;
+constexpr float kGripTo = 4.0f;             // past it, a three hundredth and falling
+struct GripTable {
+    float v[kGrip + 2] = {};
+    constexpr GripTable()
+    {
+        for (int i = 0; i < kGrip + 2; ++i) {
+            const float t = 0.25f + (float)i * (kGripTo - 0.25f) / kGrip + 0.75f;
+            v[i] = 1.0f / (t * t * t * t);
+        }
+    }
+};
+constexpr GripTable kGripTable;
+inline float grip(float t)
+{
+    if (t <= 0.25f) return 1.0f;
+    if (t >= kGripTo) return kGripTable.v[kGrip];
+    const float at = (t - 0.25f) * (kGrip / (kGripTo - 0.25f));
+    const int i = (int)at;
+    return kGripTable.v[i] + (at - (float)i) * (kGripTable.v[i + 1] - kGripTable.v[i]);
+}
+
 struct Line {
     float* buf = nullptr;
     uint32_t mask = 0;
@@ -54,9 +79,13 @@ struct Line {
     float aT = 0, gT = 0, cT = 0, compT = 0;
     float period = 0, periodT = 0;      // samples
     float bent = 0;                     // the bend and the vibrato as a part of the period
+    float stretch = 1, invPeriod = 0;   // what they make of it
+    uint32_t whole = 0;                 // the delay's first tap, and the four taps' weights
+    float taps[4] = {};
     float delay = 0;                    // of the line itself, at the end of the last sub-block
     float lp = 0, ap1 = 0, ap2 = 0;     // filter states
     float side = 0;                     // the string's place on the rocking bridge
+    float open = 1;                     // how much of it the bridge gets
     float trim = 1, panL = 1, panR = 1;
     int bowAt = 8;                      // samples between the two passes at the bow
 
@@ -70,6 +99,7 @@ struct Line {
     // The bow.
     float bite = 1;                     // the first moment grips harder: one slip a period, not two
     float bow = 0, vb = 0, slope = 5, force = 0;
+    float both = 0, each = 1, hold = 0; // is it on the octave, and what is done about it
     float held = 0;                     // s
     float vibPhase = 0, vib = 0;
 
@@ -86,12 +116,16 @@ struct Reson {      // a band-pass, unit gain at its centre
         a1 = -2 * std::cos(w) * n;
         a2 = (1 - al) * n;
     }
-    float run(float x)
+    void run(const float* x, float* out, float gain, bool add, uint32_t m)
     {
-        const float y = b0 * x + z1;
-        z1 = z2 - a1 * y;
-        z2 = -b0 * x - a2 * y;
-        return y;
+        float s1 = z1, s2 = z2;
+        for (uint32_t n = 0; n < m; ++n) {
+            const float y = b0 * x[n] + s1;
+            s1 = s2 - a1 * y;
+            s2 = -b0 * x[n] - a2 * y;
+            out[n] = add ? out[n] + gain * y : gain * y;
+        }
+        z1 = s1, z2 = s2;
     }
 };
 
@@ -109,7 +143,7 @@ struct WireEngine::Dsp {
     size_t stringFloats = 0, roomFloats = 0;
 
     float x[kStrings][kSub];
-    float up[kSub], rock[kSub], mixL[kSub], mixR[kSub], thump[kSub];
+    float up[kSub], rock[kSub], hiss[kSub], mixL[kSub], mixR[kSub], thump[kSub];
 
     // The knobs, smoothed.
     float material = 1, bloom = 0.5f;
@@ -185,7 +219,7 @@ struct WireEngine::Dsp {
         l.cT = (1 - dc) / (1 + dc);
         const float apDelay = 1 - 2 * std::atan2(l.cT * std::sin(w0), 1 + l.cT * std::cos(w0)) / w0;
         l.compT = lossDelay + 2 * apDelay;
-        l.trim = std::pow(hz / 110.0f, 0.18f);
+        l.trim = std::pow(hz / 110.0f, 0.32f);
     }
 
     void strike(int i, float vel)
@@ -293,7 +327,7 @@ void WireEngine::Dsp::control(WireEngine& e, uint32_t frames)
 
     // A rotation: what the bridge gives one string it takes from another, and
     // the sum of their energy stays what it was, whatever the angle.
-    const float turn = 0.004f + 0.20f * bloom * std::sqrt(bloom);
+    const float turn = 0.004f + 0.12f * bloom * std::sqrt(bloom);
     turnSin = std::sin(turn);
     turnCos = std::cos(turn) - 1;
 
@@ -311,9 +345,16 @@ void WireEngine::Dsp::control(WireEngine& e, uint32_t frames)
             retune(i);
             l.a = l.aT, l.g = l.gT, l.c = l.cT, l.comp = l.compT;
             l.delay = l.period - l.comp;
+            l.whole = (uint32_t)(l.delay - 1.0f);
+            lagrange(l.delay - (float)l.whole, l.taps);
             l.bowAt = std::max(3, (int)(kBeta * l.period + 0.5f));
         }
     }
+
+    // How far a smoothing of so many seconds gets in this block.
+    const auto got = [dt](float sec) { return 1 - std::exp(-dt / sec); };
+    const float bowOn = got(0.05f), bowOff = got(0.03f), biteKeep = 1 - got(0.25f), vibIn = got(0.2f),
+                tensionKeep = 1 - got(0.09f), bendIn = got(0.012f);
 
     const uint32_t held = e.held_.load(std::memory_order_acquire);
     const uint32_t seen = e.bowSeen_.load(std::memory_order_relaxed);
@@ -358,22 +399,28 @@ void WireEngine::Dsp::control(WireEngine& e, uint32_t frames)
         } else {
             l.held = 0;
         }
-        l.bow += (want - l.bow) * (1 - std::exp(-dt / (want > l.bow ? 0.05f : 0.03f)));
+        l.bow += (want - l.bow) * (want > l.bow ? bowOn : bowOff);
         if (l.bow < 1e-4f && want <= 0) l.bow = 0;
-        l.bite = l.bow <= 0 ? 1 : l.bite * std::exp(-dt / 0.25f);
+        // Its octaves would drain a bowed string's fundamental and leave the bow
+        // on the next partial. Less of it on the bridge, both ways alike: that
+        // can only take energy off the rotation, never add any.
+        l.open = 1 - 0.7f * std::min(l.bow * 12.0f, 1.0f);
+        l.bite = l.bow <= 0 ? 1 : l.bite * biteKeep;
 
         // Alive: a slow vibrato that comes with the bow, deeper the harder it leans.
         l.vibPhase += dt * (4.7f + 0.055f * (float)i);
         if (l.vibPhase > 64) l.vibPhase -= 64;
         const float depth = l.held > 0.6f ? 0.0045f * l.bow * std::min(l.held - 0.6f, 1.0f) : 0;
-        l.vib += (depth - l.vib) * (1 - std::exp(-dt / 0.2f));
+        l.vib += (depth - l.vib) * vibIn;
         l.breathPhase += dt * (0.09f + 0.007f * (float)i);
         if (l.breathPhase > 64) l.breathPhase -= 64;
-        l.tension *= std::exp(-dt / 0.09f);
+        l.tension *= tensionKeep;
         const float semis = clampf(e.bend_[i].load(std::memory_order_relaxed), -2, 2);
         const float bent = 0.05776f * semis + l.vib * sinTurn(l.vibPhase) + l.tension -
                            0.13f * now.stretch * std::min(l.bow * 25.0f, 1.0f);   // a bow pulls a stiff string sharp
-        l.bent += (bent - l.bent) * (1 - std::exp(-dt / 0.012f));
+        l.bent += (bent - l.bent) * bendIn;
+        l.stretch = 1 - l.bent + 0.5f * l.bent * l.bent;
+        l.invPeriod = 1 / (l.period * l.stretch);
         e.bowOn_[i].store(l.bow, std::memory_order_relaxed);
         e.amp_[i].store(l.amp, std::memory_order_relaxed);
     }
@@ -384,56 +431,69 @@ void WireEngine::Dsp::control(WireEngine& e, uint32_t frames)
     }
 }
 
-/// A sub-block of @p m <= kSub frames of all strings into mixL / mixR.
+/// A sub-block of @p m <= kSub frames of all strings into mixL / mixR. It
+/// never crosses a multiple of kSub, so what is written never wraps.
 void WireEngine::Dsp::strings16(uint32_t m)
 {
     const float inv = 1.0f / (float)m;
-    const float slew = 1 - std::pow(0.86f, (float)m / kSub), glide = (float)m / (0.075f * rate);
+    const float part = (float)m / kSub, slew = 0.14f * part, glide = std::min((float)m / (0.075f * rate), 1.0f);
     float sumU[kSub] = {}, sumR[kSub] = {};
 
     // What comes back to the bridge on every string.
     for (int i = 0; i < kStrings; ++i) {
         Line& l = s[i];
-        l.period += (l.periodT - l.period) * std::min(glide, 1.0f);
+        l.period += (l.periodT - l.period) * glide;
         l.a += (l.aT - l.a) * slew;
         l.g += (l.gT - l.g) * slew;
         l.c += (l.cT - l.c) * slew;
         l.comp += (l.compT - l.comp) * slew;
-        const float per = l.period * (1 - l.bent + 0.5f * l.bent * l.bent);
-        const float from = l.delay;
+        const float per = l.period * l.stretch;
         const float to = clampf(per - l.comp, (float)kSub + 4.0f, (float)l.mask - (float)kSub - 6.0f);
-        l.delay = to;
-        l.turn += (float)m / per;
+        l.turn += (float)m * l.invPeriod;
         if (l.turn >= 1) l.turn -= (float)(int)l.turn;
 
         const uint32_t whole = (uint32_t)(to - 1.0f);
-        float c[4], ce[4], st[4];
-        lagrange(from - (float)whole, c);
+        if (whole != l.whole) {             // the same delay said from the next sample
+            l.whole = whole;
+            lagrange(l.delay - (float)whole, l.taps);
+        }
+        l.delay = to;
+        float ce[4];
         lagrange(to - (float)whole, ce);
-        for (int k = 0; k < 4; ++k) st[k] = (ce[k] - c[k]) * inv;
+        float c0 = l.taps[0], c1 = l.taps[1], c2 = l.taps[2], c3 = l.taps[3];
+        const float s0 = (ce[0] - c0) * inv, s1 = (ce[1] - c1) * inv, s2 = (ce[2] - c2) * inv, s3 = (ce[3] - c3) * inv;
+        std::memcpy(l.taps, ce, sizeof ce);
 
-        const float* buf = l.buf;
-        const uint32_t mask = l.mask;
-        const float b = 1 - l.a, g = l.g, ap = l.c, side = l.side;
-        float lp = l.lp, z1 = l.ap1, z2 = l.ap2, peak = 0;
+        const uint32_t first = (pos - whole - 3) & l.mask;
+        const float* rd = l.buf + first;
+        float round[kSub + 3];
+        if (first + m + 3 > l.mask + 1) {
+            for (uint32_t n = 0; n < kSub + 3; ++n) round[n] = l.buf[(first + n) & l.mask];
+            rd = round;
+        }
+        const float b = (1 - l.a), g = l.g, ap = l.c, open = l.open, side = l.side * open;
+        float lp = l.lp, z1 = l.ap1, z2 = l.ap2;
+        float r3 = rd[0], r2 = rd[1], r1 = rd[2];
+        rd += 3;
         float* xs = x[i];
         for (uint32_t n = 0; n < m; ++n) {
-            const uint32_t r = pos + n - whole;
-            const float in = c[0] * buf[r & mask] + c[1] * buf[(r - 1) & mask] + c[2] * buf[(r - 2) & mask] +
-                             c[3] * buf[(r - 3) & mask];
-            c[0] += st[0], c[1] += st[1], c[2] += st[2], c[3] += st[3];
+            const float r0 = rd[n];
+            const float in = c0 * r0 + c1 * r1 + c2 * r2 + c3 * r3;
+            r3 = r2, r2 = r1, r1 = r0;
+            c0 += s0, c1 += s1, c2 += s2, c3 += s3;
             lp += b * (in - lp);
-            const float y = g * lp + kTiny;
+            const float y = g * lp;
             const float y1 = ap * y + z1;
             z1 = y - ap * y1;
             const float y2 = ap * y1 + z2;
             z2 = y1 - ap * y2;
             xs[n] = y2;
-            sumU[n] += y2;
+            sumU[n] += open * y2;
             sumR[n] += side * y2;
-            peak = std::max(peak, std::fabs(y2));
         }
-        l.lp = lp, l.ap1 = z1, l.ap2 = z2;
+        l.lp = lp + kTiny, l.ap1 = z1, l.ap2 = z2;
+        float peak = 0;
+        for (uint32_t n = 0; n < m; n += 3) peak = std::max(peak, std::fabs(xs[n]));
         l.amp = std::max(peak, l.amp * (1 - 14.0f * (float)m / rate));
     }
 
@@ -442,17 +502,21 @@ void WireEngine::Dsp::strings16(uint32_t m)
         const float u = kUp * sumU[n], r = sumR[n];
         up[n] = kUp * (turnCos * u - turnSin * r);
         rock[n] = turnSin * u + turnCos * r;
+        mixL[n] = mixR[n] = thump[n] = 0;
+        hiss[n] = noise();
     }
-    std::memset(mixL, 0, sizeof mixL);
-    std::memset(mixR, 0, sizeof mixR);
-    std::memset(thump, 0, sizeof thump);
 
     for (int i = 0; i < kStrings; ++i) {
         Line& l = s[i];
-        float* buf = l.buf;
-        const uint32_t mask = l.mask;
-        const float side = l.side, gl = l.panL * l.trim, gr = l.panR * l.trim;
+        float* wr = l.buf + (pos & l.mask);
+        const float open = l.open, side = l.side * open, gl = l.panL * l.trim, gr = l.panR * l.trim;
         const float* xs = x[i];
+        for (uint32_t n = 0; n < m; ++n) {
+            const float y = xs[n];
+            wr[n] = y + open * up[n] + side * rock[n];
+            mixL[n] += gl * y;
+            mixR[n] += gr * y;
+        }
 
         if (l.wait >= 0) {
             l.wait -= (int)m;
@@ -461,54 +525,68 @@ void WireEngine::Dsp::strings16(uint32_t m)
                 strike(i, l.waitVel);
             }
         }
-        // The bow: its speed, how hard it grips, and whether it touches at all.
-        const float p = l.bow;
-        const float force = std::min(p * 25.0f, 1.0f), vb = 0.008f + 0.090f * p;
-        const float slope = (0.30f - 0.12f * p) * (1 - 0.8f * l.bite) / vb;
-        const bool played = l.left > 0 || l.nEnv > 1e-5f || force > 0 || l.force > 0;
-        if (!played) {
-            for (uint32_t n = 0; n < m; ++n) {
-                buf[(pos + n) & mask] = xs[n] + up[n] + side * rock[n];
-                mixL[n] += gl * xs[n];
-                mixR[n] += gr * xs[n];
-            }
-            continue;
-        }
-        const float dForce = (force - l.force) * inv, dVb = (vb - l.vb) * inv, dSlope = (slope - l.slope) * inv;
-        const float rosin = 0.08f + 0.62f * p * p;
+        // Whatever touches the string goes in twice, `back` samples apart.
         const uint32_t back = (uint32_t)l.bowAt;
-        for (uint32_t n = 0; n < m; ++n) {
-            const uint32_t at = pos + n;
-            const float in = xs[n] + up[n] + side * rock[n];
-            float f = 0;
-            if (l.left > 0) {
-                --l.left;
-                const float hc = l.hCos * l.hC - l.hSin * l.hS;
-                l.hSin = l.hSin * l.hC + l.hCos * l.hS;
-                l.hCos = hc;
-                f = l.hAmp * (1 - hc);
-            }
-            const float hiss = noise();
-            if (l.nEnv > 1e-5f) {
-                l.nLp += l.nCut * (hiss * l.nEnv - l.nLp);
+        if (l.left > 0 || l.nEnv > 0) {
+            for (uint32_t n = 0; n < m; ++n) {
+                float f = 0;
+                if (l.left > 0) {
+                    --l.left;
+                    const float hc = l.hCos * l.hC - l.hSin * l.hS;
+                    l.hSin = l.hSin * l.hC + l.hCos * l.hS;
+                    l.hCos = hc;
+                    f = l.hAmp * (1 - hc);
+                }
+                l.nLp += l.nCut * (hiss[n] * l.nEnv - l.nLp);
                 l.nEnv *= l.nDecay;
                 f += l.nLp;
-                if (l.nEnv <= 1e-5f) l.nEnv = l.nLp = 0;
+                thump[n] += f;
+                wr[n] += f;
+                l.buf[(pos + n - back) & l.mask] -= f;
             }
-            thump[n] += f;
-            l.force += dForce;
-            l.vb += dVb;
-            l.slope += dSlope;
-            float& late = buf[(at - back) & mask];
-            if (l.force > 0) {
-                const float dv = l.vb * (1 + rosin * hiss) - (in - late);
-                const float t = std::fabs(dv) * l.slope + 0.75f, t2 = t * t;
-                f += l.force * dv * (t > 1 ? 1 / (t2 * t2) : 1);
+            if (l.nEnv < 1e-6f) l.nEnv = l.nLp = 0;
+        }
+
+        // The bow: its speed, how hard it grips, and whether it touches at all.
+        const float p = l.bow, force = std::min(p * 25.0f, 1.0f);
+        if (force <= 0 && l.force <= 0) continue;
+        const float vb = 0.008f + 0.090f * p, slope = (0.30f - 0.12f * p) * (1 - 0.8f * l.bite) / vb;
+        const float dForce = (force - l.force) * inv, dVb = (vb - l.vb) * inv, dSlope = (slope - l.slope) * inv;
+        const float rosin = (0.08f + 0.62f * p * p) * (i & 1 ? 1.0f : -1.0f);
+        const uint32_t mask = l.mask;
+        float* buf = l.buf;
+        // A bow can settle on the octave and leave the string's own note out,
+        // most of all where an octave string has just taken it. Then the wave
+        // repeats after half a period; as long as it does, what the two halves
+        // have in common is held back, and the note comes up under it.
+        const uint32_t half = (uint32_t)(0.5f * l.period * l.stretch + 0.5f);
+        float both = 0, each = 1e-9f;
+        for (uint32_t n = 0; n < m; n += 2) {
+            const float h = buf[(pos + n - half) & mask];
+            both += xs[n] * h;
+            each += xs[n] * xs[n] + h * h;
+        }
+        l.both += (both - l.both) * 0.02f;
+        l.each += (each - l.each) * 0.02f;
+        const float hold = std::clamp(2 * l.both / l.each - 0.4f, 0.0f, 0.3f) * force;
+        if (hold > 0 || l.hold > 0) {
+            float k = l.hold;
+            for (uint32_t n = 0; n < m; ++n) {
+                k += (hold - l.hold) * inv;
+                wr[n] -= k * (xs[n] + buf[(pos + n - half) & mask]);
             }
-            buf[at & mask] = in + f;
+            l.hold = hold;
+        }
+        float fo = l.force, sp = l.vb, sl = l.slope;
+        for (uint32_t n = 0; n < m; ++n) {
+            fo += dForce;
+            sp += dVb;
+            sl += dSlope;
+            float& late = buf[(pos + n - back) & mask];
+            const float slip = sp + sp * rosin * hiss[n] - wr[n] + late;
+            const float f = fo * slip * grip(std::fabs(slip) * sl);
+            wr[n] += f;
             late -= f;
-            mixL[n] += gl * xs[n];
-            mixR[n] += gr * xs[n];
         }
         l.force = force;
         l.vb = vb;
@@ -522,44 +600,66 @@ void WireEngine::Dsp::space(float* out, uint32_t m)
 {
     const float wood = now.body * 0.9f, dry = 0.34f * now.gain;
     const float send = 0.10f + 0.50f * bloom, size = 0.60f + 0.36f * std::sqrt(bloom);
-    const float dampK = 0.42f;
     const float fall = 1 - 1 / (0.35f * rate), rise = 1 - std::exp(-1 / (0.0015f * rate));
-    for (uint32_t n = 0; n < m; ++n) {
-        float l = mixL[n], r = mixR[n];
-        const float knock = 0.35f * thump[n];
-        const float bl = body[0][0].run(l + knock) + body[0][1].run(l + knock) + 0.7f * body[0][2].run(l + knock);
-        const float br = body[1][0].run(r + knock) + body[1][1].run(r + knock) + 0.7f * body[1][2].run(r + knock);
-        warmL += warmCut * (l - warmL);
-        warmR += warmCut * (r - warmR);
-        l = dry * (l + kWarm * warmL + wood * bl);
-        r = dry * (r + kWarm * warmR + wood * br);
-
-        float in = send * 0.5f * (l + r) + kTiny;
-        for (int k = 0; k < 2; ++k) {
+    float in[kSub];
+    float* mix[2] = {mixL, mixR};
+    float* warm[2] = {&warmL, &warmR};
+    for (int ch = 0; ch < 2; ++ch) {
+        float* x1 = mix[ch];
+        float w = *warm[ch], box[kSub], hit[kSub];
+        for (uint32_t n = 0; n < m; ++n) {
+            hit[n] = x1[n] + 0.35f * thump[n];
+            w += warmCut * (x1[n] - w);
+            x1[n] += kWarm * w;
+        }
+        *warm[ch] = w;
+        body[ch][0].run(hit, box, 1.0f, false, m);
+        body[ch][1].run(hit, box, 1.0f, true, m);
+        body[ch][2].run(hit, box, 0.7f, true, m);
+        for (uint32_t n = 0; n < m; ++n) x1[n] = dry * (x1[n] + wood * box[n]);
+    }
+    for (uint32_t n = 0; n < m; ++n) in[n] = send * 0.5f * (mixL[n] + mixR[n]) + kTiny;
+    for (int k = 0; k < 2; ++k) {
+        for (uint32_t n = 0; n < m; ++n) {
             float& cell = spread[k][spreadAt[k]];
-            const float d = cell, u = in - 0.62f * d;
+            const float d = cell, u = in[n] - 0.62f * d;
             cell = u;
-            in = d + 0.62f * u;
+            in[n] = d + 0.62f * u;
             if (++spreadAt[k] == spreadLen[k]) spreadAt[k] = 0;
         }
-        float tap[kRoomLines], all = 0;
-        for (int k = 0; k < kRoomLines; ++k) {
-            roomLp[k] += dampK * (roomLine[k][roomAt[k]] - roomLp[k]);
-            tap[k] = roomLp[k];
-            all += tap[k];
-        }
-        all *= 2.0f / kRoomLines;
-        for (int k = 0; k < kRoomLines; ++k) {
-            roomLine[k][roomAt[k]] = in + size * (tap[k] - all);
-            if (++roomAt[k] == roomLen[k]) roomAt[k] = 0;
-        }
-        l += 0.6f * (tap[0] - tap[2] + tap[4] - tap[6]);
-        r += 0.6f * (tap[1] - tap[3] + tap[5] - tap[7]);
+    }
 
-        dcL = l - dcXL + 0.9985f * dcL;
-        dcXL = l;
-        dcR = r - dcXR + 0.9985f * dcR;
-        dcXR = r;
+    // Eight lines, each longer than a sub-block, so they are read and
+    // written a line at a time.
+    float tap[kRoomLines][kSub], all[kSub] = {};
+    for (int k = 0; k < kRoomLines; ++k) {
+        float lp = roomLp[k];
+        const float sign = k & 2 ? -0.6f : 0.6f;
+        float* side = mix[k & 1];
+        uint32_t at = roomAt[k];
+        for (uint32_t n = 0; n < m; ++n) {
+            lp += 0.42f * (roomLine[k][at] - lp);
+            if (++at == roomLen[k]) at = 0;
+            tap[k][n] = lp;
+            all[n] += lp;
+            side[n] += sign * lp;
+        }
+        roomLp[k] = lp;
+    }
+    for (int k = 0; k < kRoomLines; ++k) {
+        uint32_t at = roomAt[k];
+        for (uint32_t n = 0; n < m; ++n) {
+            roomLine[k][at] = in[n] + size * (tap[k][n] - (2.0f / kRoomLines) * all[n]);
+            if (++at == roomLen[k]) at = 0;
+        }
+        roomAt[k] = at;
+    }
+
+    for (uint32_t n = 0; n < m; ++n) {
+        dcL = mixL[n] - dcXL + 0.9985f * dcL;
+        dcXL = mixL[n];
+        dcR = mixR[n] - dcXR + 0.9985f * dcR;
+        dcXR = mixR[n];
         const float peak = std::max(std::fabs(dcL), std::fabs(dcR));
         env = peak > env ? env + rise * (peak - env) : env * fall;
         const float gain = env > 0.35f ? 0.35f / env * (1 + 0.45f * (env - 0.35f) / (0.4f + env)) : 1.0f;
@@ -665,7 +765,7 @@ void WireEngine::process(const float*, float* out, uint32_t frames)
         const uint32_t block = std::min<uint32_t>(frames - done, 64);   // the board's; a longer one is cut to it
         d.control(*this, block);
         for (uint32_t n = 0; n < block;) {
-            const uint32_t m = std::min(kSub, block - n);
+            const uint32_t m = std::min(kSub - (d.pos & (kSub - 1)), block - n);
             d.strings16(m);
             d.space(out + 2 * (done + n), m);
             n += m;

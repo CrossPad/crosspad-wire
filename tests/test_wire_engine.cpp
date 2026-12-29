@@ -223,13 +223,15 @@ TEST_CASE("the bow comes, stays and goes without a click")
             r.e->release(s);
             r.render(0.1);
             const float end = r.step;
+            r.render(0.5);
+            const double after = r.db();       // it rings on, it is not cut
             r.render(4);
             r.render(1);
             INFO("material " << m << " string " << s);
             CHECK(start < 1.3f * steady);
             CHECK(end < 1.3f * steady);
             CHECK(r.db() < loud - 1);
-            CHECK(r.db() > loud - 75);     // it rings on, it is not cut
+            CHECK(after > loud - 25);
         }
     }
 }
@@ -245,6 +247,27 @@ TEST_CASE("a held pad bows by itself, until pressure says otherwise")
     r.e->bow(3, 0);
     r.render(0.5);
     CHECK(r.e->bowOn(3) < 0.01f);
+}
+
+TEST_CASE("the bow holds a string's own note, not its octave, while the others ring along")
+{
+    const auto partial = [](const std::vector<float>& x, double hz, uint32_t rate) {
+        std::complex<double> z = 0;
+        for (size_t i = 0; i < x.size(); ++i)
+            z += (0.5 - 0.5 * std::cos(2 * kPi * i / x.size())) * x[i] * std::polar(1.0, -2 * kPi * hz * (double)i / rate);
+        return 20 * std::log10(std::abs(z) + 1e-9);
+    };
+    for (int m = 0; m < kMaterials; ++m) {
+        for (int s = 0; s < kStrings; ++s) {
+            Run r((float)m, 0.5f);
+            r.e->press(s, 1);             // no pressure said: the engine's own bow
+            r.render(2.6);
+            r.render(1);
+            const double hz = hzOf(0, 0, s);
+            INFO("material " << m << " string " << s);
+            CHECK(partial(r.mono, hz, r.rate) > partial(r.mono, 2 * hz, r.rate) - 10);
+        }
+    }
 }
 
 TEST_CASE("random play for a minute with every knob turning")

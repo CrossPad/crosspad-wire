@@ -1,0 +1,55 @@
+# Wire
+
+Sixteen strings on sixteen pads. Hit one and it rings; lean on the pad and a
+bow takes it; the strings in tune with it ring along. A prototype, the one app
+of the **wire** firmware kit.
+
+How to play it:
+
+1. **Hit a pad**: harder is louder and brighter. The colour is the note; pads
+   of one colour are octaves, and those wake each other.
+2. **Keep holding**: the bow comes. Pressure swells it and makes it grittier.
+   Let go and the string rings out by itself.
+3. **No pressure (mouse, keyboard)? Hold and turn the encoder**: that leans on
+   every held pad.
+4. **Swipe across the screen** to strum; touch a ringing string to stop it. A
+   very light tap on a ringing pad stops that one, the power button all.
+5. **Encoder**: turn = the value shown, push = the next one: MATERIAL (nylon,
+   steel, glass, light, and all between), BLOOM (how much the strings hear each
+   other, and the room), TUNING, KEY. Change the last two while it rings: the
+   strings slide there.
+
+Tunings: OPEN, DUSK, HAZE, RAIN (five notes each, any pads together fit),
+OVERTONE (the partials of one low string), TWINS (eight pairs, a hair apart).
+All in pure ratios, so against a piano some notes are off: up to 31 cents in
+HAZE, 49 (the eleventh partial) in OVERTONE.
+
+On the board, rolling the finger to a side bends the note up to a semitone.
+
+## How it works
+
+A digital waveguide a string, a friction curve for the bow, and one bridge all
+sixteen end on: a small rotation of their waves, which moves energy from
+string to string and cannot make any (`src/WireEngine.hpp`). The picture is
+the wave that is in each delay line, slowed down.
+
+## Missing
+
+Nobody has played it on the board or tuned the pressure curve to real fingers;
+no presets (every start is STEEL, OPEN, D), no recording, no MIDI, no
+following a CrossPad on a computer's screen.
+
+## Build and test
+
+Simulator: `cmake ... -DCROSSPAD_FW_KIT=wire -DCROSSPAD_EXTRA_APPS=<this folder>`
+with `config/fw_kits/wire.json`.
+
+Host tests: `cmake -S tests -B tests/build -DCROSSPAD_CORE_DIR=<crosspad-core> && cmake --build tests/build && ctest --test-dir tests/build`
+
+Demo: `tests/build/wire_render demo.wav 18 < tools/demo.score`
+
+GPL-3.0-or-later.
+
+## Changelog
+
+- **0.1.0**: first version, a prototype
