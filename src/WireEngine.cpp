@@ -16,6 +16,7 @@ constexpr float kBeta = 0.127f;         // where the hammer and the bow meet the
 constexpr float kUp = 0.25f;            // the bridge going up and down: 1 / sqrt(16) for every string
 constexpr float kWarm = 1.8f;           // the bridge's force is thin at the bottom: +9 dB under 260 Hz
 constexpr float kTiny = 1e-15f;         // keeps the recursions out of the denormals
+constexpr float kOut = 0.7f;           // after the limiter: leaves the headphones room
 constexpr float kShapeScale = 6000.0f;
 
 inline float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
@@ -87,6 +88,7 @@ struct Line {
     float lp = 0, ap1 = 0, ap2 = 0;     // filter states
     float side = 0;                     // the string's place on the rocking bridge
     float open = 1;                     // how much of it the bridge gets
+    float tone = 0, toneLp = 0, toneCut = 0;    // the bow's place as heard, on the way out only
     float trim = 1, panL = 1, panR = 1;
     int bowAt = 8;                      // samples between the two passes at the bow
 
@@ -410,7 +412,7 @@ void WireEngine::Dsp::control(WireEngine& e, uint32_t frames)
     // How far a smoothing of so many seconds gets in this block.
     const auto got = [dt](float sec) { return 1 - std::exp(-dt / sec); };
     const float bowOn = got(0.05f), bowOff = got(0.03f), biteKeep = 1 - got(0.25f), vibIn = got(0.2f),
-                tensionKeep = 1 - got(0.09f), bendIn = got(0.012f);
+                tensionKeep = 1 - got(0.09f), bendIn = got(0.012f), toneIn = got(0.04f);
 
     const uint32_t held = e.held_.load(std::memory_order_acquire);
     const uint32_t seen = e.bowSeen_.load(std::memory_order_relaxed);
@@ -476,6 +478,10 @@ void WireEngine::Dsp::control(WireEngine& e, uint32_t frames)
                            0.13f * now.stretch * std::min(l.bow * 25.0f, 1.0f);   // a bow pulls a stiff string sharp
         l.bent += (bent - l.bent) * bendIn;
         l.stretch = 1 - l.bent + 0.5f * l.bent * l.bent;
+        const float tone = clampf(e.tone_[i].load(std::memory_order_relaxed), -1, 1);
+        l.tone += (tone - l.tone) * toneIn;
+        if (std::fabs(l.tone) < 0.004f && tone == 0) l.tone = 0;
+        else l.toneCut = 1 - std::exp((l.tone < 0 ? -9.4f : -25.0f) / l.period);  // 1.5 or 4 times its note
         l.invPeriod = 1 / (l.period * l.stretch);
         e.bowOn_[i].store(l.bow, std::memory_order_relaxed);
         e.amp_[i].store(l.amp, std::memory_order_relaxed);
@@ -572,6 +578,18 @@ void WireEngine::Dsp::strings16(uint32_t m)
             wr[n] = y + open * up[n] + side * rock[n];
             mixL[n] += gl * y;
             mixR[n] += gr * y;
+        }
+        if (l.tone != 0) {                  // on what is heard of it only: the string stays in tune
+            const float k = l.tone < 0 ? 1.5f * l.tone : 2.6f * l.tone, cut = l.toneCut;
+            const float part = -0.5f * l.tone;   // as loud as without
+            float lp = l.toneLp;
+            for (uint32_t n = 0; n < m; ++n) {
+                lp += cut * (xs[n] - lp);
+                const float d = k * (xs[n] - lp) + part * xs[n];
+                mixL[n] += gl * d;
+                mixR[n] += gr * d;
+            }
+            l.toneLp = lp + kTiny;
         }
 
         if (l.wait >= 0) {
@@ -719,8 +737,8 @@ void WireEngine::Dsp::space(float* outL, float* outR, uint32_t m)
         const float peak = std::max(std::fabs(dcL), std::fabs(dcR));
         env = peak > env ? env + rise * (peak - env) : env * fall;
         const float gain = env > 0.35f ? 0.35f / env * (1 + 0.45f * (env - 0.35f) / (0.4f + env)) : 1.0f;
-        outL[n] = softClip(gain * dcL);
-        outR[n] = softClip(gain * dcR);
+        outL[n] = kOut * softClip(gain * dcL);
+        outR[n] = kOut * softClip(gain * dcR);
     }
 }
 
@@ -751,6 +769,7 @@ WireEngine::WireEngine()
         strike_[i].store(0);
         bow_[i].store(0);
         bend_[i].store(0);
+        tone_[i].store(0);
         amp_[i].store(0);
         bowOn_[i].store(0);
         for (auto& v : shape_[i]) v.store(0);

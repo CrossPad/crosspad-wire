@@ -51,6 +51,9 @@ public:
     /// held for half a second bows by itself, softly.
     void bow(int s, float pressure);
     /// The string pulled aside, in semitones (the press rolling over the pad).
+    /// -1..1: the bow over the fingerboard, soft .. at the bridge, bright.
+    void tone(int s, float t) { tone_[s & 15].store(t, std::memory_order_relaxed); }
+    float toneOf(int s) const { return tone_[s & 15].load(std::memory_order_relaxed); }
     void bend(int s, float semitones) { bend_[s & 15].store(semitones, std::memory_order_relaxed); }
     /// A finger laid on the string: it stops within a tenth of a second.
     void damp(int s) { damp_.fetch_or(1u << (s & 15), std::memory_order_relaxed); }
@@ -94,7 +97,7 @@ private:
     // whether it came from a pad (then a soft one may damp).
     std::atomic<uint32_t> strike_[kStrings];
     std::atomic<uint32_t> held_{0}, bowSeen_{0}, damp_{0};
-    std::atomic<float> bow_[kStrings], bend_[kStrings];
+    std::atomic<float> bow_[kStrings], bend_[kStrings], tone_[kStrings] = {};
     std::atomic<float> material_{1.0f}, bloom_{0.5f};
     std::atomic<int> tuning_{0}, key_{0};
 

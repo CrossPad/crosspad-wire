@@ -31,13 +31,13 @@
 #include "lvgl.h"
 
 #include "WireEngine.hpp"
+#include "PadTouch.hpp"
 #include "WireUi.hpp"
 
 namespace {
 
 constexpr const char* kPadLogicName = "Wire";
 constexpr uint32_t kTickMs = 30;
-constexpr float kFullPressure = 127.0f;        // what the pads send at the most; more counts as that
 constexpr float kPressStep = 0.07f;            // a detent of the encoder on the held pads' bow
 
 wire::WireEngine s_engine;     // lives as long as the firmware: the render may hold it a block after detach
@@ -50,8 +50,7 @@ std::atomic<uint16_t> s_held{0};
 /* The bow on a held pad is the finger's pressure plus what the encoder adds;
  * neither until it has said something, so the engine's own soft bow stands. */
 std::atomic<float> s_finger[16], s_knob[16];
-std::atomic<int> s_panRef[16];
-constexpr int kNoPan = 999;
+std::atomic<int> s_pressure[16], s_pan[16];
 
 void sendBow(int pad)
 {
@@ -74,7 +73,8 @@ public:
         if (pad > 15) return;
         s_finger[pad] = 0;
         s_knob[pad] = 0;
-        s_panRef[pad] = kNoPan;
+        s_pressure[pad] = s_pan[pad] = 0;
+        s_engine.tone(pad, 0);
         s_engine.press(pad, (float)velocity / 127.0f);
         s_held.fetch_or((uint16_t)(1u << pad));
     }
@@ -87,17 +87,25 @@ public:
     void onPadPressure(crosspad::PadManager&, uint8_t pad, uint8_t pressure) override
     {
         if (pad > 15 || !(s_held.load() >> pad & 1)) return;
-        s_finger[pad] = std::min((float)pressure / kFullPressure, 1.0f);
-        sendBow(pad);
+        s_pressure[pad] = pressure;
+        touch(pad);
     }
-    /* The finger rolled to a side pulls the string: from where it landed, up
-     * to a semitone each way. */
     void onPadPan(crosspad::PadManager&, uint8_t pad, int8_t pan) override
     {
         if (pad > 15 || !(s_held.load() >> pad & 1)) return;
-        if (s_panRef[pad] == kNoPan) s_panRef[pad] = pan;
-        const float off = (float)(pan - s_panRef[pad]) / 64.0f, dead = 0.12f;
-        s_engine.bend(pad, std::fabs(off) < dead ? 0.0f : std::clamp(off > 0 ? off - dead : off + dead, -1.0f, 1.0f));
+        s_pan[pad] = pan;
+        touch(pad);
+    }
+
+private:
+    /* The pad's left is the bow over the fingerboard, soft; its right is the
+     * bow at the bridge, bright. */
+    static void touch(uint8_t pad)
+    {
+        const PadTouch t = PadTouch::from(s_pressure[pad].load(), s_pan[pad].load());
+        s_finger[pad] = t.force;
+        s_engine.tone(pad, t.lean);
+        sendBow(pad);
     }
 };
 std::shared_ptr<WirePadLogic> s_padLogic;
@@ -161,17 +169,16 @@ void onEncoderKey(lv_event_t* e)
     wire_ui_pressed_harder(top);
 }
 
-/* The power button's click: a hand laid across all the strings; with none
- * ringing it closes the app, unless it is the one app of its kit. */
+/* The power button's click closes the app, as everywhere; where there is
+ * nothing to go back to it is a hand laid across all the strings. */
 bool onPowerBack(void*)
 {
-#ifndef WIRE_ONLY_APP
-    bool ringing = false;
-    for (int i = 0; i < wire::kStrings; ++i) ringing |= s_engine.amp(i) > 0.004f;
-    if (!ringing) return false;
-#endif
+#ifdef WIRE_ONLY_APP
     s_engine.dampAll();
     return true;
+#else
+    return false;
+#endif
 }
 
 lv_obj_t* lv_CreateWire(lv_obj_t* parent, App* app)

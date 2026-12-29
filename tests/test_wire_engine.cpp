@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include <catch2/catch_test_macros.hpp>
 
+#include "PadTouch.hpp"
 #include "WireEngine.hpp"
 
 #include <algorithm>
@@ -311,4 +312,46 @@ TEST_CASE("what it costs here, and its memory")
     const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::printf("5 s of sixteen bowed strings in %.0f ms; %zu bytes\n", sec * 1000, r.e->memoryBytes());
     CHECK(r.e->memoryBytes() < 300 * 1024);
+}
+
+TEST_CASE("a finger: as strong on an edge as in the middle, a side only when it has one")
+{
+    // A pad's own numbers, one press getting harder on the right edge.
+    const PadTouch edge = PadTouch::from(54, 63), mid = PadTouch::from(94, 53), firm = PadTouch::from(114, 14);
+    CHECK(edge.lean > 0.8f);
+    CHECK(mid.lean < edge.lean);
+    CHECK(firm.lean == 0);
+    CHECK(edge.force > 0.7f);
+    CHECK(mid.force >= edge.force);
+    CHECK(firm.force == 1);
+    CHECK(PadTouch::from(54, -64).lean < -0.8f);
+    CHECK(PadTouch::from(20, 0).lean == 0);
+    CHECK(PadTouch::from(0, 0).force == 0);
+    CHECK(PadTouch::from(127, 63).lean <= 1);
+}
+
+TEST_CASE("the pad's left is softer, its right brighter, and the string stays in tune")
+{
+    for (int s : {0, 5, 12}) {
+        double bright[3];
+        for (int k = 0; k < 3; ++k) {
+            Run r;
+            r.e->press(s, 0.5f);
+            r.e->bow(s, 0.6f);
+            r.e->tone(s, (float)(k - 1));
+            r.render(1.5);
+            r.render(1.5);
+            CHECK(r.peak < 0.75f);
+            CHECK(std::fabs(centsOff(r.mono, hzOf(0, 0, s), r.rate)) < 8);
+            double d = 0, e = 1e-12;                    // the high half of it, roughly
+            for (size_t i = 1; i < r.mono.size(); ++i) {
+                d += std::pow(r.mono[i] - r.mono[i - 1], 2);
+                e += std::pow(r.mono[i], 2);
+            }
+            bright[k] = 10 * std::log10(d / e);
+            std::printf("string %d tone %d: %.1f dBFS, brightness %.1f dB\n", s, k - 1, r.db(), bright[k]);
+        }
+        CHECK(bright[0] < bright[1] - 3);
+        CHECK(bright[2] > bright[1] + 2);
+    }
 }

@@ -25,6 +25,7 @@ constexpr uint32_t kKin[6] = {0xFFA51E, 0xFF4B5C, 0xD65CFF, 0x3D8BFF, 0x1FE0A8, 
 constexpr int kSegments = 12;               // of a drawn string
 constexpr int kReach = 8;                   // px a string swings to a side: within its own band
 constexpr float kTop = 7;
+constexpr int kATick = 10;                  // strings drawn anew in a tick: 16 at once are half a screen
 constexpr float kBowAt = 0.86f;             // down the string
 
 enum Param { Material, Bloom, Tune, Key, kParams };
@@ -39,12 +40,23 @@ struct {
     lv_obj_t *root, *stage, *panel;
 } U;
 
+constexpr int kMaxW = 640;                  // px, the widest stage there is a row for
+
+/// A string as the painter wants it: whole numbers, 256ths of a pixel.
+struct Trace {
+    int x, half, step, knob, knobR;
+    int swing[kSegments + 1];
+    int16_t from, to, top, end;
+    int16_t hairX[2], hairY[2], mark[3];
+    bool swings, ghost, bowed;
+    uint32_t colour, core;                  // what soft and line were mixed from
+    uint16_t soft[17], line[17];
+};
+
 struct {
     wire::WireEngine* e;
     float k = 1;                            // display pixels a design pixel
-    uint16_t* pic = nullptr;                // the stage, w x h pixels, while the app is open
-    int w = 0, h = 0;
-    lv_image_dsc_t image;
+    int w = 0, h = 0;                       // the stage in pixels
     // What the encoder set; kept while the app is closed.
     float material = 1.0f, bloom = 0.5f;
     int tuning = 0, key = 0, param = Material;
@@ -53,8 +65,17 @@ struct {
     float show[kStrings];                   // brightness 0..1, eased
     float bow[kStrings];
     float hair[kStrings];                   // where the bow has got to
+    float lean[kStrings];                   // the finger's: the bow up the string or down at the bridge
     bool still[kStrings];
     float wide[kStrings];                   // the widest of swing
+    int waits[kStrings];                    // ticks since it was drawn
+    float shown[kStrings];                  // show when it was
+    Trace trace[kStrings];                  // what the painter reads
+    int bridge[kMaxW][2];               // its upper and lower edge in each column, 256ths
+    int bridgeTop = 0;
+    uint16_t wood[17];
+    /* Not statics of the painter: the compiler takes a lock at each look at one. */
+    uint16_t back, hairs, marks;
     float press = -1;                       // the encoder's bow, shown while >= 0
     uint16_t held = 0;
     int hint = HitPad;
@@ -84,100 +105,127 @@ int px(float v) { return (int)std::lround(v * S.k); }
 
 /* ── Drawing ─────────────────────────────────────────────────────────── */
 
-/* The strings are painted into a picture of the stage here, and LVGL copies
- * the parts that changed: a swinging string as LVGL's own lines is thirty
- * slanted ones, and sixteen strings took the board 200 ms a frame. Each string
- * has a band of its own, half way to its neighbours, painted over whole. */
+/* The strings are painted by hand, straight into the buffer LVGL is about to
+ * send: a swinging string as LVGL's own lines is thirty slanted ones, and as a
+ * picture in PSRAM every pixel crossed the slow memory three times. Each
+ * string has a band of its own, half way to its neighbours. */
 
 int bandFrom(int s) { return s ? px(stringX(s) - 9.85f) : 0; }
 int bandTo(int s) { return s < kStrings - 1 ? px(stringX(s) + 9.85f) : S.w; }
+int fix(float v) { return (int)std::lround(v * 256.0f); }
+uint16_t pixel(uint32_t c) { return lv_color_to_u16(C(c)); }
 
 /// The background to a colour in sixteen steps, as pixels.
-struct Shade {
-    uint16_t v[17];
-    explicit Shade(uint32_t c)
-    {
-        for (int i = 0; i <= 16; ++i) v[i] = lv_color_to_u16(C(mix(kBack, c, (float)i / 16.0f)));
-    }
-    uint16_t at(float cover) const { return v[(int)(std::clamp(cover, 0.0f, 1.0f) * 16.0f + 0.5f)]; }
-};
-
-/// The pixels x1..x2 of a row, the two at its ends by how much of them it covers.
-inline void run(uint16_t* row, int from, int to, float x1, float x2, const Shade& c, float opa)
+void shade(uint16_t v[17], uint32_t c)
 {
-    const int a = std::max((int)x1, from), b = std::min((int)x2, to - 1);
-    for (int x = a; x <= b; ++x) row[x] = c.at(opa * (std::min(x2, (float)(x + 1)) - std::max(x1, (float)x)));
+    for (int i = 0; i <= 16; ++i) v[i] = pixel(mix(kBack, c, (float)i / 16.0f));
 }
 
-void box(int from, int to, float x1, float y1, float x2, float y2, uint16_t c)
+/// String @p s as it is now, worked out for the painter.
+void trace(int s)
 {
-    const int a = std::max(px(x1), from), b = std::min(px(x2), to);
-    for (int y = std::max(px(y1), 0); y < std::min(px(y2), S.h); ++y)
-        for (int x = a; x < b; ++x) S.pic[y * S.w + x] = c;
-}
-
-void paintString(int s)
-{
-    const int from = bandFrom(s), to = bandTo(s);
-    static const uint16_t back = lv_color_to_u16(C(kBack));
-    for (int y = 0; y < S.h; ++y) std::fill(S.pic + y * S.w + from, S.pic + y * S.w + to, back);
-
-    // The bridge the strings end on, under the string.
-    static const Shade wood(0x3A2C22);
-    for (int x = from; x < to; ++x) {
-        const float at = ((float)x + 0.5f) / S.k;
-        const int a = std::clamp((int)((at - 12.0f) / 19.7f), 0, kStrings - 2);
-        if (at < stringX(0) - 2.5f || at > stringX(kStrings - 1) + 2.5f) continue;
-        const float rise = (stringEnd(a + 1) - stringEnd(a)) / 19.7f;
-        const float mid = (stringEnd(a) + rise * std::clamp(at - stringX(a), 0.0f, 19.7f)) * S.k;
-        const float half = 2.5f * S.k * std::sqrt(1 + rise * rise);
-        for (int y = std::max((int)(mid - half), 0); y <= std::min((int)(mid + half), S.h - 1); ++y)
-            S.pic[y * S.w + x] = wood.at(std::min(mid + half, (float)(y + 1)) - std::max(mid - half, (float)y));
-    }
-
-    const float x = stringX(s) * S.k, end = stringEnd(s) * S.k, top = kTop * S.k;
-    const float half = 0.5f * S.k * (s < 5 ? 3.0f : s < 10 ? 2.5f : 2.0f);
+    Trace& t = S.trace[s];
+    const float end = stringEnd(s) * S.k, top = kTop * S.k;
+    t.from = (int16_t)bandFrom(s), t.to = (int16_t)bandTo(s);
+    t.x = fix(stringX(s) * S.k);
+    t.half = fix(0.5f * S.k * (s < 5 ? 3.0f : s < 10 ? 2.5f : 2.0f));
+    t.top = (int16_t)top, t.end = (int16_t)std::min((int)end, S.h);
+    t.step = (int)(65536.0f * kSegments / (end - top));
     const uint32_t c = mix(mix(kBack, colour(s), 0.38f), colour(s), S.show[s] * 1.6f);
-    const Shade line(S.still[s] ? c : mix(c, 0xFFFFFF, (S.show[s] - 0.45f) * 0.9f)), soft(c);
-    float wide = 0;
-    if (!S.still[s])
-        for (float v : S.swing[s]) wide = std::max(wide, std::fabs(v));
-    const float step = kSegments / (end - top);
-    for (int y = (int)top; y < std::min((int)end, S.h); ++y) {
-        uint16_t* row = S.pic + y * S.w;
-        float d = 0;
-        if (wide > 0) {
-            const float at = std::clamp(((float)y + 0.5f - top) * step, 0.0f, (float)kSegments - 0.001f);
-            const int k = (int)at;
-            d = S.k * (S.swing[s][k] + (S.swing[s][k + 1] - S.swing[s][k]) * (at - (float)k));
-            // A wide swing leaves its other side as an afterimage.
-            if (wide > 2.5f) run(row, from, to, x - d - half, x - d + half, soft, 0.3f);
-        }
-        run(row, from, to, x + d - half, x + d + half, line, 1);
+    const uint32_t core = S.still[s] ? c : mix(c, 0xFFFFFF, (S.show[s] - 0.45f) * 0.9f);
+    if (c != t.colour) shade(t.soft, t.colour = c);
+    if (core != t.core) shade(t.line, t.core = core);
+    t.swings = false, t.ghost = false;
+    for (int k = 0; k <= kSegments; ++k) {
+        const float v = S.still[s] ? 0.0f : S.swing[s][k];
+        t.swing[k] = fix(v * S.k);
+        t.swings |= t.swing[k] != 0;
+        t.ghost |= std::fabs(v) > 2.5f;     // a wide swing leaves its other side as an afterimage
     }
-    const float r = 3.5f * S.k;
-    for (int y = std::max((int)(end - r), 0); y <= std::min((int)(end + r), S.h - 1); ++y) {
-        const float up = (float)y + 0.5f - end, w = r * r - up * up;
-        if (w > 0) run(S.pic + y * S.w, from, to, x - std::sqrt(w), x + std::sqrt(w), soft, 1);
-    }
-
-    if (S.bow[s] > 0.01f) {
-        const float sx = stringX(s), y = kTop + (stringEnd(s) - kTop) * kBowAt, h = 2.0f + 6.0f * S.bow[s];
-        const float l = sx - 9.5f;
-        box(from, to, l, y - h / 2, sx + 9.5f, y + h / 2, lv_color_to_u16(C(kHair)));
+    t.knob = fix(end), t.knobR = fix(3.5f * S.k);
+    t.bowed = S.bow[s] > 0.01f;
+    if (t.bowed) {
+        const float y = kTop + (stringEnd(s) - kTop) * (kBowAt + (S.lean[s] < 0 ? 0.30f : 0.08f) * S.lean[s]), h = 2.0f + 6.0f * S.bow[s], l = stringX(s) - 9.5f;
+        t.hairY[0] = (int16_t)px(y - h / 2), t.hairY[1] = (int16_t)px(y + h / 2);
+        t.hairX[0] = (int16_t)px(l), t.hairX[1] = (int16_t)px(l + 19);
         for (int k = 0; k < 3; ++k) {       // marks on the hair, so that it is seen to travel
             float m = std::fmod(S.hair[s] + 7.0f * (float)k, 21.0f);
             if (m < 0) m += 21.0f;
-            if (m < 17.0f) box(from, to, l + m, y - h / 2, l + m + 2, y + h / 2, lv_color_to_u16(C(0xB08A50)));
+            t.mark[k] = (int16_t)(m < 17.0f ? px(l + m) : -100);
         }
     }
 }
 
-/// String @p s drawn anew, @p reach design pixels to its sides handed to the display.
+/// The pixels x1..x2 (in 256ths) of a row, the two at its ends by how much of them is covered.
+inline void run(uint16_t* row, int from, int to, int x1, int x2, const uint16_t v[17], int opa = 16)
+{
+    const int a = std::max(x1 >> 8, from), b = std::min((x2 - 1) >> 8, to - 1);
+    for (int x = a; x <= b; ++x)
+        row[x] = v[((std::min(x2, (x + 1) << 8) - std::max(x1, x << 8)) * opa + 128) >> 8];
+}
+
+/// Row @p y of the stage from column @p a up to @p b; row[x] is column x, and strings s1..s2 are in it.
+void paintRow(uint16_t* row, int y, int a, int b, int s1, int s2)
+{
+    std::fill(row + a, row + b, S.back);
+    const int mid = (y << 8) + 128;
+    // The bridge the strings end on, under them.
+    if (mid + 512 > S.bridgeTop) {
+        const int y1 = y << 8, y2 = y1 + 256;
+        for (int x = a; x < b; ++x) {
+            const int cover = std::min(S.bridge[x][1], y2) - std::max(S.bridge[x][0], y1);
+            if (cover > 0) row[x] = S.wood[(cover * 16 + 128) >> 8];
+        }
+    }
+    for (int s = s1; s <= s2; ++s) {
+        const Trace& t = S.trace[s];
+        const int from = std::max((int)t.from, a), to = std::min((int)t.to, b);
+        if (y >= t.top && y < t.end) {
+            int d = 0;
+            if (t.swings) {
+                const int at = std::clamp(((mid - (t.top << 8)) * (t.step >> 4)) >> 4, 0, (kSegments << 16) - 1);
+                const int k = at >> 16;
+                d = t.swing[k] + (((t.swing[k + 1] - t.swing[k]) * ((at & 0xFFFF) >> 4)) >> 12);
+                if (t.ghost) run(row, from, to, t.x - d - t.half, t.x - d + t.half, t.soft, 5);
+            }
+            run(row, from, to, t.x + d - t.half, t.x + d + t.half, t.line);
+        }
+        const int up = mid - t.knob;
+        if (std::abs(up) < t.knobR) {
+            const int w = (int)std::sqrt((float)(t.knobR * t.knobR - up * up));
+            run(row, from, to, t.x - w, t.x + w, t.soft);
+        }
+        if (t.bowed && y >= t.hairY[0] && y < t.hairY[1]) {
+            const int l = std::max((int)t.hairX[0], from), r = std::min((int)t.hairX[1], to);
+            for (int x = l; x < r; ++x) row[x] = S.hairs;
+            for (int m : t.mark)
+                for (int x = std::max(m, l); x < std::min(m + px(2), r); ++x) row[x] = S.marks;
+        }
+    }
+}
+
+void bridgeShape()
+{
+    shade(S.wood, 0x3A2C22);
+    S.back = pixel(kBack), S.hairs = pixel(kHair), S.marks = pixel(0xB08A50);
+    S.bridgeTop = S.h << 8;
+    for (int x = 0; x < S.w; ++x) {
+        const float at = ((float)x + 0.5f) / S.k;
+        S.bridge[x][0] = S.bridge[x][1] = 0;
+        if (at < stringX(0) - 2.5f || at > stringX(kStrings - 1) + 2.5f) continue;
+        const int a = std::clamp((int)((at - 12.0f) / 19.7f), 0, kStrings - 2);
+        const float rise = (stringEnd(a + 1) - stringEnd(a)) / 19.7f;
+        const float mid = (stringEnd(a) + rise * std::clamp(at - stringX(a), 0.0f, 19.7f)) * S.k;
+        const float half = 2.5f * S.k * std::sqrt(1 + rise * rise);
+        S.bridge[x][0] = fix(mid - half), S.bridge[x][1] = fix(mid + half);
+        S.bridgeTop = std::min(S.bridgeTop, S.bridge[x][0]);
+    }
+}
+
+/// String @p s anew, @p reach design pixels to its sides.
 void repaint(int s, float reach)
 {
-    if (!S.pic) return;
-    paintString(s);
+    trace(s);
     lv_area_t o;
     lv_obj_get_coords(U.stage, &o);
     lv_area_t a = {(int32_t)(o.x1 + std::max(bandFrom(s), px(stringX(s) - reach))), o.y1 + px(kTop) - 1,
@@ -185,15 +233,44 @@ void repaint(int s, float reach)
     lv_obj_invalidate_area(U.stage, &a);
 }
 
+/* Comes before LVGL's own drawing of the stage and instead of it: the stage
+ * has a solid background only to be known as covering what is under it. */
 void onStageDraw(lv_event_t* e)
 {
-    if (!S.pic) return;
-    lv_area_t o;
+    lv_layer_t* l = lv_event_get_layer(e);
+    lv_event_stop_processing(e);
+    lv_area_t o, c;
     lv_obj_get_coords(U.stage, &o);
-    lv_draw_image_dsc_t d;
-    lv_draw_image_dsc_init(&d);
-    d.src = &S.image;
-    lv_draw_image(lv_event_get_layer(e), &d, &o);
+    c = {std::max(o.x1, l->_clip_area.x1), std::max(o.y1, l->_clip_area.y1), std::min(o.x2, l->_clip_area.x2),
+         std::min(o.y2, l->_clip_area.y2)};
+    if (c.x1 > c.x2 || c.y1 > c.y2) return;
+    // What is under the stage and waits to be drawn, first.
+    while (l->draw_task_head) {
+        lv_draw_dispatch_wait_for_request();
+        if (!lv_draw_dispatch_layer(lv_obj_get_display(U.stage), l)) {
+            lv_draw_wait_for_finish();
+            lv_draw_dispatch_request();
+        }
+    }
+    const int a = c.x1 - o.x1, b = c.x2 - o.x1 + 1, size = lv_color_format_get_size(l->color_format);
+    static uint16_t row[kMaxW];
+    int s1 = 0, s2 = kStrings - 1;
+    while (s1 < s2 && S.trace[s1].to <= a) ++s1;
+    while (s2 > s1 && S.trace[s2].from >= b) --s2;
+    for (int y = c.y1; y <= c.y2; ++y) {
+        paintRow(row, y - o.y1, a, b, s1, s2);
+        auto* to = static_cast<uint8_t*>(lv_draw_layer_go_to_xy(l, c.x1 - l->buf_area.x1, y - l->buf_area.y1));
+        if (size == 2) {
+            std::memcpy(to, row + a, (size_t)(b - a) * 2);
+            continue;
+        }
+        for (int x = a; x < b; ++x, to += size) {       // 24 or 32 bits: the simulator, a screenshot
+            const uint16_t p = row[x];
+            to[0] = (uint8_t)((p & 31) * 255 / 31), to[1] = (uint8_t)((p >> 5 & 63) * 255 / 63);
+            to[2] = (uint8_t)((p >> 11) * 255 / 31);
+            if (size == 4) to[3] = 255;
+        }
+    }
 }
 
 void rect(lv_layer_t* l, float x1, float y1, float x2, float y2, uint32_t c, lv_opa_t opa, int radius, const lv_area_t& o)
@@ -353,6 +430,7 @@ lv_obj_t* wire_ui_create(lv_obj_t* parent, wire::WireEngine& engine)
     engine.setKey(S.key);
     for (int s = 0; s < kStrings; ++s) {
         S.show[s] = S.bow[s] = S.hair[s] = S.wide[s] = 0;
+        S.waits[s] = 0, S.shown[s] = 0;
         S.still[s] = true;
     }
     S.press = -1;
@@ -361,7 +439,7 @@ lv_obj_t* wire_ui_create(lv_obj_t* parent, wire::WireEngine& engine)
 
     lv_obj_update_layout(parent);
     S.k = std::min((float)lv_obj_get_content_width(parent) / 320.0f, (float)lv_obj_get_content_height(parent) / 240.0f);
-    if (S.k <= 0) S.k = 1;
+    S.k = std::clamp(S.k, 0.1f, (float)kMaxW / 320.0f);
 
     U.root = plain(parent);
     lv_obj_set_size(U.root, LV_PCT(100), LV_PCT(100));
@@ -376,22 +454,18 @@ lv_obj_t* wire_ui_create(lv_obj_t* parent, wire::WireEngine& engine)
     lv_obj_remove_flag(U.stage, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICK_FOCUSABLE | LV_OBJ_FLAG_GESTURE_BUBBLE));
     /* A strum is a strum, not the screen-wide back swipe. */
     lv_obj_add_flag(U.stage, crosspad_gui::kDragsHorizontal);
-    lv_obj_add_event_cb(U.stage, onStageDraw, LV_EVENT_DRAW_MAIN, nullptr);
+    lv_obj_set_style_bg_color(U.stage, C(kBack), 0);
+    lv_obj_set_style_bg_opa(U.stage, LV_OPA_COVER, 0);
+    lv_obj_add_event_cb(U.stage, onStageDraw, static_cast<lv_event_code_t>(LV_EVENT_DRAW_MAIN | LV_EVENT_PREPROCESS),
+                        nullptr);
     for (lv_event_code_t c : {LV_EVENT_PRESSED, LV_EVENT_PRESSING, LV_EVENT_RELEASED, LV_EVENT_PRESS_LOST})
         lv_obj_add_event_cb(U.stage, onTouch, c, nullptr);
 
     S.w = px(320), S.h = px(240);
-    S.pic = static_cast<uint16_t*>(std::malloc((size_t)S.w * S.h * 2));
-    if (S.pic) {
-        std::memset(&S.image, 0, sizeof S.image);
-        S.image.header.magic = LV_IMAGE_HEADER_MAGIC;
-        S.image.header.cf = LV_COLOR_FORMAT_RGB565;
-        S.image.header.w = (uint16_t)S.w;
-        S.image.header.h = (uint16_t)S.h;
-        S.image.header.stride = (uint16_t)(S.w * 2);
-        S.image.data_size = (uint32_t)S.w * S.h * 2;
-        S.image.data = reinterpret_cast<const uint8_t*>(S.pic);
-        for (int s = 0; s < kStrings; ++s) paintString(s);
+    bridgeShape();
+    for (int s = 0; s < kStrings; ++s) {
+        S.trace[s].colour = S.trace[s].core = 0xFFFFFFFFu;
+        trace(s);
     }
 
     U.panel = plain(U.stage);
@@ -405,17 +479,27 @@ lv_obj_t* wire_ui_create(lv_obj_t* parent, wire::WireEngine& engine)
 void wire_ui_forget()
 {
     std::memset(&U, 0, sizeof U);
-    std::free(S.pic);
-    S.pic = nullptr;
 }
 
 void wire_ui_tick(uint16_t held)
 {
     if (!U.stage || !S.e) return;
+    // Which strings are due: the longer it waits and the more there is to see, the sooner.
+    float due[kStrings];
     for (int s = 0; s < kStrings; ++s) {
         const float amp = S.e->amp(s), bow = S.e->bowOn(s);
         const float bright = std::min(std::sqrt(amp * 1.7f), 1.0f);
         S.show[s] += (bright - S.show[s]) * (bright > S.show[s] ? 0.8f : 0.25f);
+        const float turn = std::fabs(S.show[s] - S.shown[s]);
+        ++S.waits[s];
+        const bool bowed = bow > 0.01f || S.bow[s] > 0.01f;
+        const bool rests = S.still[s] && amp < 0.0005f && turn < 0.02f && !bowed;
+        due[s] = rests ? 0 : (float)S.waits[s] * (0.5f + S.wide[s] + (bowed ? 5.0f : 0.0f) + 20.0f * turn);
+    }
+    for (int n = 0; n < kATick;) {
+        const int s = (int)(std::max_element(due, due + kStrings) - due);
+        if (due[s] <= 0) break;
+        due[s] = 0;
 
         // The velocity wave summed up is where the string is: two waves, one each way.
         float w[wire::kShape], at[wire::kShape + 1];
@@ -425,7 +509,7 @@ void wire_ui_tick(uint16_t held)
         mean /= wire::kShape;
         at[0] = 0;
         for (int k = 0; k < wire::kShape; ++k) at[k + 1] = at[k] + (w[k] - mean);
-        float now[kSegments + 1], wide = 0;
+        float wide = 0;
         for (int k = 0; k <= kSegments; ++k) {
             const float half = 0.5f * wire::kShape * (float)k / kSegments;
             const int i = (int)half;
@@ -434,23 +518,26 @@ void wire_ui_tick(uint16_t held)
             const int j = wire::kShape - i;
             const float bwd = at[j] + (at[j - 1] - at[j]) * t;
             const float d = (fwd - bwd) * 5.0f;
-            now[k] = kReach * d / (2.2f + std::fabs(d));       // small swings large, large ones bounded
-            wide = std::max(wide, std::fabs(now[k]));
+            S.swing[s][k] = kReach * d / (2.2f + std::fabs(d));    // small swings large, large ones bounded
+            wide = std::max(wide, std::fabs(S.swing[s][k]));
         }
-        now[0] = now[kSegments] = 0;
+        S.swing[s][0] = S.swing[s][kSegments] = 0;
 
-        const bool still = wide < 0.35f;
-        const bool lit = std::fabs(bright - S.show[s]) > 0.02f;
+        const float bow = S.e->bowOn(s);
         const bool bowed = bow > 0.01f || S.bow[s] > 0.01f;
-        if (!still || !S.still[s] || lit || bowed) {
-            std::copy(now, now + kSegments + 1, S.swing[s]);
-            S.still[s] = still;
-            S.bow[s] = bow;
-            // Up bow, down bow, each about a second.
-            S.hair[s] += (((lv_tick_get() + 170u * (uint32_t)s) / 1100u) & 1 ? 1.0f : -1.0f) * (0.7f + 2.6f * bow);
-            repaint(s, std::max(std::max(wide, S.wide[s]) + 3, bowed ? 10.0f : 4.5f));
-            S.wide[s] = wide;
-        }
+        const bool was = S.still[s];
+        S.still[s] = wide < 0.35f;
+        if (was && S.still[s] && !bowed && std::fabs(S.show[s] - S.shown[s]) < 0.02f) continue;
+        ++n;
+        S.bow[s] = bow;
+        S.lean[s] += (S.e->toneOf(s) - S.lean[s]) * 0.4f;
+        // Up bow, down bow, each about a second.
+        S.hair[s] += (((lv_tick_get() + 170u * (uint32_t)s) / 1100u) & 1 ? 1.0f : -1.0f) * (0.7f + 2.6f * bow) *
+                     (float)S.waits[s];
+        repaint(s, std::max(std::max(wide, S.wide[s]) + 3, bowed ? 10.0f : 4.5f));
+        S.wide[s] = wide;
+        S.shown[s] = S.show[s];
+        S.waits[s] = 0;
     }
 
     if (held && !S.held) hintDone(HitPad);

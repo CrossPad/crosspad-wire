@@ -24,7 +24,8 @@ OVERTONE (the partials of one low string), TWINS (eight pairs, a hair apart).
 All in pure ratios, so against a piano some notes are off: up to 31 cents in
 HAZE, 49 (the eleventh partial) in OVERTONE.
 
-On the board, rolling the finger to a side bends the note up to a semitone.
+On the board a side of the pad is the bow's place: left soft, right bright. A
+firm press in the middle has no side.
 
 ## How it works
 

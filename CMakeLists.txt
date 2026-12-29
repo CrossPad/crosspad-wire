@@ -34,7 +34,7 @@ idf_component_register(
 )
 
 if(_wire_srcs)
-    set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/src/WireEngine.cpp" PROPERTIES
+    set_source_files_properties("${CMAKE_CURRENT_LIST_DIR}/src/WireEngine.cpp" "${CMAKE_CURRENT_LIST_DIR}/src/WireUi.cpp" PROPERTIES
         COMPILE_OPTIONS "-O2;-fno-math-errno;-fno-trapping-math;-freciprocal-math;-fno-signed-zeros")
     if(_wire_kit STREQUAL "wire")
         # Its own kit starts into it: there is no home screen to go back to.
