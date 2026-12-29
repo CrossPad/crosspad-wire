@@ -1,0 +1,23 @@
+{
+  "name": "Wire",
+  "id": "wire",
+  "version": "0.1.0",
+  "description": "Sixteen physically modelled strings: a hit strikes one, leaning on the pad bows it, and the strings in tune with it ring along; four materials, six tunings, strum across the screen; the one app of the wire firmware kit",
+  "category": "audio",
+  "icon": "wire.png",
+  "component_path": "components/crosspad-wire",
+  "kits": [
+    "wire"
+  ],
+  "platforms": [
+    "esp-idf",
+    "pc"
+  ],
+  "requires": {
+    "crosspad-core": ">=2.65.0,<3.0.0",
+    "crosspad-gui": ">=2.26.0,<3.0.0"
+  },
+  "changelog": [
+    "0.1.0: first version, a prototype"
+  ]
+}
