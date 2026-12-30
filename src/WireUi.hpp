@@ -15,6 +15,20 @@
 
 #include <cstdint>
 
+/// What the encoder has set: kept from one start to the next.
+struct WireSettings {
+    int material = 0;      // tenths
+    int bloom = 0;         // hundredths
+    int tuning = 0, key = 0;
+    bool operator==(const WireSettings& o) const
+    {
+        return material == o.material && bloom == o.bloom && tuning == o.tuning && key == o.key;
+    }
+};
+WireSettings wire_ui_settings();
+/// Before wire_ui_create(); values out of range are brought into it.
+void wire_ui_restore(const WireSettings& w);
+
 lv_obj_t* wire_ui_create(lv_obj_t* parent, wire::WireEngine& engine);
 /// The screen is gone: drop every object pointer.
 void wire_ui_forget();

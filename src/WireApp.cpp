@@ -20,6 +20,7 @@
 #include <crosspad/pad/IPadLogicHandler.hpp>
 #include <crosspad/pad/PadManager.hpp>
 #include <crosspad/platform/PlatformServices.hpp>
+#include <crosspad/settings/IKeyValueStore.hpp>
 
 #include "crosspad-gui/components/app_icon.h"
 #include "crosspad-gui/components/boot_splash.h"
@@ -120,8 +121,43 @@ uint32_t s_backToken = 0;
 uint32_t s_padColor[16];
 bool s_greeted = false;
 
+/* What the encoder has set, kept: written once it has stood still a while. */
+constexpr const char* kNs = "wire";
+constexpr uint32_t kSaveAfterMs = 2000;
+WireSettings s_kept, s_seen;
+uint32_t s_seenAt = 0;
+
+void restore()
+{
+    crosspad::IKeyValueStore* kv = crosspad::getPlatformServices().kvStore;
+    if (kv && kv->readBool(kNs, "saved", false)) {
+        wire_ui_restore({(int)kv->readI32(kNs, "material", 0), (int)kv->readI32(kNs, "bloom", 0),
+                         (int)kv->readI32(kNs, "tuning", 0), (int)kv->readI32(kNs, "key", 0)});
+    }
+    s_kept = s_seen = wire_ui_settings();
+}
+
+void keep(bool now)
+{
+    const WireSettings w = wire_ui_settings();
+    if (!(w == s_seen)) {
+        s_seen = w;
+        s_seenAt = lv_tick_get();
+    }
+    if (w == s_kept || (!now && lv_tick_elaps(s_seenAt) < kSaveAfterMs)) return;
+    s_kept = w;
+    crosspad::IKeyValueStore* kv = crosspad::getPlatformServices().kvStore;
+    if (!kv) return;
+    kv->saveI32(kNs, "material", w.material);
+    kv->saveI32(kNs, "bloom", w.bloom);
+    kv->saveI32(kNs, "tuning", w.tuning);
+    kv->saveI32(kNs, "key", w.key);
+    kv->saveBool(kNs, "saved", true);
+}
+
 void tick(lv_timer_t*)
 {
+    keep(false);
     // Once it can be seen, a hand over the strings from low to high: this is
     // what is here. Not over somebody already playing.
     if (!s_greeted && !boot_splash_active()) {
@@ -185,6 +221,7 @@ bool onPowerBack(void*)
 lv_obj_t* lv_CreateWire(lv_obj_t* parent, App* app)
 {
     (void)app;
+    restore();
     lv_obj_t* root = wire_ui_create(parent, s_engine);
 
     /* One object always in edit mode, so a turn is a key here rather than a
@@ -221,6 +258,7 @@ void lv_DestroyWire(lv_obj_t* root)
         lv_timer_delete(s_timer);
         s_timer = nullptr;
     }
+    keep(true);
     s_engine.dampAll();
     if (crosspad::IFxBus* b = bus()) b->detach();
     /* The render may still be inside its last block; a few later it is not, and

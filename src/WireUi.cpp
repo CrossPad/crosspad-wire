@@ -421,6 +421,19 @@ void rootGone(lv_event_t*) { wire_ui_forget(); }
 
 } // namespace
 
+WireSettings wire_ui_settings()
+{
+    return {(int)std::lround(S.material * 10.0f), (int)std::lround(S.bloom * 100.0f), S.tuning, S.key};
+}
+
+void wire_ui_restore(const WireSettings& w)
+{
+    S.material = std::clamp((float)w.material / 10.0f, 0.0f, (float)(wire::kMaterials - 1));
+    S.bloom = std::clamp((float)w.bloom / 100.0f, 0.0f, 1.0f);
+    S.tuning = std::clamp(w.tuning, 0, wire::kTunings - 1);
+    S.key = std::clamp(w.key, wire::kKeyMin, wire::kKeyMax);
+}
+
 lv_obj_t* wire_ui_create(lv_obj_t* parent, wire::WireEngine& engine)
 {
     S.e = &engine;

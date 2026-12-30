@@ -1,13 +1,12 @@
 {
   "name": "Wire",
   "id": "wire",
-  "version": "0.4.0",
-  "description": "Sixteen physically modelled strings: a hit strikes one, leaning on the pad bows it, and the strings in tune with it ring along; four materials, six tunings, strum across the screen; the one app of the wire firmware kit",
+  "version": "0.5.0",
+  "description": "Sixteen physically modelled strings: a hit strikes one, leaning on the pad bows it, and the strings in tune with it ring along; four materials, six tunings, strum across the screen; in the synth firmware kit",
   "category": "audio",
   "icon": "wire.png",
   "component_path": "components/crosspad-wire",
   "kits": [
-    "wire",
     "synth"
   ],
   "platforms": [
@@ -19,6 +18,7 @@
     "crosspad-gui": ">=2.26.0,<3.0.0"
   },
   "changelog": [
+    "0.5.0: material, bloom, tuning and key are kept when the CrossPad is switched off",
     "0.4.0: a pad's left and right reach much further, softer and brighter, and answer to a small lean",
     "0.3.0: the strings are painted straight into the buffer the display sends, ten a tick (12-23 ms a picture on the board, was 47-102); strength and left/right read from both cells of a pad: left is a soft bow, right a bright one, instead of a pitch bend; 3 dB quieter; the power button leaves the app in a shared kit",
     "0.2.0: runs on the board: the strings at half the output rate, asleep when nothing rings, their state in the internal RAM (34-49 % of a core by itself, was 67-104 %); the screen from a picture of its own; also in the synth kit",
