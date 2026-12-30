@@ -104,7 +104,8 @@ private:
     {
         const PadTouch t = PadTouch::from(s_pressure[pad].load(), s_pan[pad].load());
         s_finger[pad] = t.force;
-        s_engine.tone(pad, t.lean);
+        // A firm press fills both halves and leans little: small leans count for more.
+        s_engine.tone(pad, std::copysign(std::pow(std::fabs(t.lean), 0.6f), t.lean));
         sendBow(pad);
     }
 };

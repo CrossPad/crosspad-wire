@@ -351,7 +351,7 @@ TEST_CASE("the pad's left is softer, its right brighter, and the string stays in
             bright[k] = 10 * std::log10(d / e);
             std::printf("string %d tone %d: %.1f dBFS, brightness %.1f dB\n", s, k - 1, r.db(), bright[k]);
         }
-        CHECK(bright[0] < bright[1] - 3);
-        CHECK(bright[2] > bright[1] + 2);
+        CHECK(bright[0] < bright[1] - 10);
+        CHECK(bright[2] > bright[1] + 3);
     }
 }

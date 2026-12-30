@@ -88,7 +88,7 @@ struct Line {
     float lp = 0, ap1 = 0, ap2 = 0;     // filter states
     float side = 0;                     // the string's place on the rocking bridge
     float open = 1;                     // how much of it the bridge gets
-    float tone = 0, toneLp = 0, toneCut = 0;    // the bow's place as heard, on the way out only
+    float tone = 0, toneLp = 0, toneLp2 = 0, toneCut = 0;    // the bow's place as heard, on the way out only
     float trim = 1, panL = 1, panR = 1;
     int bowAt = 8;                      // samples between the two passes at the bow
 
@@ -481,7 +481,7 @@ void WireEngine::Dsp::control(WireEngine& e, uint32_t frames)
         const float tone = clampf(e.tone_[i].load(std::memory_order_relaxed), -1, 1);
         l.tone += (tone - l.tone) * toneIn;
         if (std::fabs(l.tone) < 0.004f && tone == 0) l.tone = 0;
-        else l.toneCut = 1 - std::exp((l.tone < 0 ? -9.4f : -25.0f) / l.period);  // 1.5 or 4 times its note
+        else l.toneCut = 1 - std::exp((l.tone < 0 ? -9.4f : -63.0f) / l.period);  // 1.5 or 10 times its note
         l.invPeriod = 1 / (l.period * l.stretch);
         e.bowOn_[i].store(l.bow, std::memory_order_relaxed);
         e.amp_[i].store(l.amp, std::memory_order_relaxed);
@@ -580,15 +580,20 @@ void WireEngine::Dsp::strings16(uint32_t m)
             mixR[n] += gr * y;
         }
         if (l.tone != 0) {                  // on what is heard of it only: the string stays in tune
-            const float k = l.tone < 0 ? 1.5f * l.tone : 2.6f * l.tone, cut = l.toneCut;
-            const float part = -0.5f * l.tone;   // as loud as without
-            float lp = l.toneLp;
+            /* Left: what is above 1.5 times the note goes. Right: much more of
+             * what is above 10 times it. Two poles each. */
+            const bool soft = l.tone < 0;
+            const float a = std::fabs(l.tone), cut = l.toneCut;
+            const float dry = soft ? -a : 8.5f * a, low = soft ? 0 : -18.0f * a, low2 = soft ? 1.9f * a : 9.0f * a;
+            float lp = l.toneLp, lp2 = l.toneLp2;
             for (uint32_t n = 0; n < m; ++n) {
                 lp += cut * (xs[n] - lp);
-                const float d = k * (xs[n] - lp) + part * xs[n];
+                lp2 += cut * (lp - lp2);
+                const float d = dry * xs[n] + low * lp + low2 * lp2;
                 mixL[n] += gl * d;
                 mixR[n] += gr * d;
             }
+            l.toneLp2 = lp2 + kTiny;
             l.toneLp = lp + kTiny;
         }
 
