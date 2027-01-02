@@ -26,6 +26,8 @@
 #include "crosspad-gui/components/boot_splash.h"
 #include "crosspad-gui/components/nav_group.h"
 #include "crosspad-gui/components/power_gesture.h"
+#include "crosspad-gui/components/ui_modal.h"
+#include "crosspad-gui/fw/IFwViewService.h"
 #include "crosspad-gui/platform/IGuiPlatform.h"
 #include "crosspad-gui/widgets/gui_helpers.h"
 
@@ -206,12 +208,20 @@ void onEncoderKey(lv_event_t* e)
     wire_ui_pressed_harder(top);
 }
 
-/* The power button's click closes the app, as everywhere; where there is
- * nothing to go back to it is a hand laid across all the strings. */
+/* In a kit with a home screen the click closes the app; alone in its own there
+ * is only the launcher to go back to, and a hand is laid across the strings
+ * while it asks. */
 bool onPowerBack(void*)
 {
 #ifdef WIRE_ONLY_APP
     s_engine.dampAll();
+    ui_modal_confirm("Leave Wire", "Leave Wire and restart the CrossPad?", "Leave", "Cancel",
+                     [](bool yes, void*) {
+                         if (!yes) return;
+                         keep(true);
+                         crosspad_gui::fwViewService().flowSwitchAndRestart(true);
+                     },
+                     nullptr, nullptr);
     return true;
 #else
     return false;

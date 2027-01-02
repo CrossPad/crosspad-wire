@@ -45,7 +45,8 @@ screen.
 ## Build and test
 
 Board: the kit is `config/profiles/synth.json` in platform-idf
-(`-DCROSSPAD_FW_KIT=synth`).
+(`-DCROSSPAD_FW_KIT=synth`), or `wire`, a kit of its own: there the power
+button asks, then leaves it.
 
 Host tests: `cmake -S tests -B tests/build -DCROSSPAD_CORE_DIR=<crosspad-core> && cmake --build tests/build && ctest --test-dir tests/build`
 
